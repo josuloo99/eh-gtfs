@@ -32,6 +32,7 @@ const ICONS = {
   car: P('M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 4a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm0 12.2c-2.1 0-3.9-1.1-5-2.7.03-1.65 3.3-2.55 5-2.55s4.97.9 5 2.55c-1.1 1.6-2.9 2.7-5 2.7z'),
   share: P('M18 16.08c-.76 0-1.44.3-1.96.77L8.91 12.7c.05-.23.09-.46.09-.7s-.04-.47-.09-.7l7.05-4.11c.54.5 1.25.81 2.04.81 1.66 0 3-1.34 3-3s-1.34-3-3-3-3 1.34-3 3c0 .24.04.47.09.7L8.04 9.81C7.5 9.31 6.79 9 6 9c-1.66 0-3 1.34-3 3s1.34 3 3 3c.79 0 1.5-.31 2.04-.81l7.12 4.16c-.05.21-.08.43-.08.65 0 1.61 1.31 2.92 2.92 2.92s2.92-1.31 2.92-2.92-1.31-2.92-2.92-2.92z'),
   person: P('M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z'),
+  check: P('M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41L9 16.17z'),
 };
 const ic = (name, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">${ICONS[name] || ''}</svg>`;
 
@@ -1306,15 +1307,27 @@ async function doShare() {
   if (b < a) return;
   sendShare(v.name === 'trip' ? tripShareText(v.data, a, b) : stationShareText(v, a, b));
 }
-/** Hands the text lines (+ a link to the current view) to the native share sheet, or copies them. */
-async function sendShare(lines) {
-  const url = location.origin + location.pathname + location.hash;
+/** Hands the text lines (+ a link, by default to the current view) to the native share sheet, or copies them. */
+async function sendShare(lines, url = location.origin + location.pathname + location.hash) {
   const text = lines.join('\n') + '\n🔗 ' + url;
   try {
     if (navigator.share) { await navigator.share({ title: lines[0], text }); return; }
   } catch (e) { if (e && e.name === 'AbortError') return; }
-  try { await navigator.clipboard.writeText(text); toast(t('share_copied')); }
+  try { await navigator.clipboard.writeText(text); toast(t('share_copied')); flashCopied(); }
   catch (e) { toast(t('error')); }
+}
+/** The share button that was last pressed turns green, with a check mark, for a moment when its text lands on the clipboard. */
+let shareBtn = null, shareBtnTimer = 0;
+function unflashCopied() {
+  $$('.copied').forEach(x => { x.classList.remove('copied'); x.innerHTML = ic('share'); });
+}
+function flashCopied() {
+  const b = shareBtn; if (!b || !b.isConnected) return;
+  clearTimeout(shareBtnTimer);
+  unflashCopied();
+  b.classList.add('copied');
+  b.innerHTML = ic('check');
+  shareBtnTimer = setTimeout(unflashCopied, 2000);
 }
 /** Typical gap between services, in minutes: the middle half of the gaps of the busiest direction, rounded to 5. */
 function headwayText(directions) {
@@ -1355,6 +1368,7 @@ document.addEventListener('click', ev => {
   const a = el.dataset.act, d = el.dataset;
   if (el.tagName === 'INPUT') return;
   ev.stopPropagation();
+  if (a === 'share-go' || a === 'share-line' || a === 'plan-share') shareBtn = el;   // flashCopied() colours it
   switch (a) {
     case 'station':
       map.closePopup();
@@ -1497,7 +1511,7 @@ async function loadAgencies() {
   } catch (e) { return true; }
 }
 async function boot() {
-  const h = decodeURIComponent((location.hash || '').slice(1));
+  const raw = location.hash || '', h = decodeURIComponent(raw.slice(1));
   planInit();
   $('#btn-locate').innerHTML = ic('target');
   $('#search-ic').innerHTML = ic('search');
@@ -1520,5 +1534,6 @@ async function boot() {
   if (h.startsWith('s=')) { const [a, id, dt] = h.slice(2).split('|'); if (a && id) openStation(a, id, /^\d{8}$/.test(dt || '') ? dt : null); }
   else if (h.startsWith('r=')) { const [a, id] = h.slice(2).split('|'); if (a && id) openRoute(a, id); }
   else if (h.startsWith('t=')) { const [a, id, dt] = h.slice(2).split('|'); if (a && id) openTrip(a, id, dt || '', !!dt); }
+  else if (raw.startsWith('#plan&')) planFromHash(new URLSearchParams(raw.slice(6)));   // a shared journey
 }
 boot();

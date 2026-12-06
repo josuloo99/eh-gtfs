@@ -409,6 +409,9 @@ h3.region.hourh { position: sticky; top: -1px; background: var(--bg); padding: v
 .dep.out, .tl li.out { opacity: .4; }
 .btn[aria-pressed="true"] { border-color: var(--ink); }
 .btn.icon-only .ic { margin-right: 0; }
+/* a share button whose text was just copied to the clipboard (flashCopied() in app.js) */
+[data-act="share-go"], [data-act="share-line"], [data-act="plan-share"] { transition: background-color .3s, border-color .3s, color .3s; }
+.btn.copied, .btn.copied:hover { background: var(--good); border-color: var(--good); color: var(--ink-text); }
 
 /* ---------- directions (journey planner) */
 @media (max-width: 800px) { #btn-directions { width: 48px; height: 48px; border-radius: 50%; background: var(--surface); border-color: transparent; box-shadow: var(--shadow); } }
@@ -474,6 +477,12 @@ h3.region.hourh { position: sticky; top: -1px; background: var(--bg); padding: v
 .jstops, .jsteps { list-style: none; margin: var(--sp-2) 0 0; padding: 0; font-size: var(--fs-m); font-weight: 400; }
 .jstops li, .jsteps li { display: flex; gap: var(--sp-3); padding: var(--sp-1) 0; border-bottom: 1px solid var(--line); line-height: 1.3; }
 .jsteps li { justify-content: space-between; }
+/* the share button of the open journey sits after its duration; it can't live inside .jhead (a button), so it is laid over it */
+.jcard.open { position: relative; }
+.jcard.open .jt { padding-right: 52px; }
+/* centred on the time row with a negative margin, not a transform: .btn:active's scale() would replace it */
+.jshare { position: absolute; right: var(--sp-3); top: calc(var(--sp-3) + var(--fs-xl) * .6); height: 44px; margin-top: -22px; }
+@media (hover: hover) and (pointer: fine) { .jshare { height: 36px; margin-top: -18px; } }
 .jd .linkbtn { padding-left: 0; padding-top: var(--sp-2); min-height: 32px; }
 
 .pend { background: none; border: 0; }
