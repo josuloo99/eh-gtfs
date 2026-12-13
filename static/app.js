@@ -53,8 +53,8 @@ const POLL_VIEW_MS = 20000;
 // Zoom thresholds, the same for every mode. Stops: shown from this zoom, whatever they serve (bus, train, metro...).
 // Live vehicles: drawn one by one from VEHICLE_MIN_ZOOM; zoomed further out they are grouped into count bubbles,
 // so the opening view of the whole territory is never empty.
-const STOP_MIN_ZOOM = 13;
-const VEHICLE_MIN_ZOOM = 10;
+const STOP_MIN_ZOOM = 17;
+const VEHICLE_MIN_ZOOM = 16;
 const CLUSTER_PX = 76;        // size of the grid cell of a vehicle bubble, in screen pixels
 
 /** Languages in the order shown in the selectors: Euskara, Español, Français, English. */
@@ -89,6 +89,7 @@ const S = {
   me: null,
   alerts: [],
   linesAgency: ls.get('linesAgency') || '',
+  agencyQuery: '',
   routesCache: {},
   mapStyle: ls.get('mapStyle') === 'detailed' ? 'detailed' : 'simple',
 };
@@ -499,7 +500,7 @@ async function pollVehicles() {
   } catch (e) { console.warn(e); } finally { vehBusy = false; }
 }
 
-// ───────────────────────────────────────────────────────────── quick filter overlay (modes + active filters)
+// ───────────────────────────────────────────────────────────── map filter shortcut + active filters
 const allModes = () => CHIP_MODES.every(m => S.filters.modes.has(m));
 /** With every mode showing nothing looks selected; tapping a mode then shows only that mode. */
 function modeChip(m) {
@@ -514,7 +515,10 @@ function toggleMode(m) {
 }
 function renderMapFilter() {
   const f = S.filters;
-  let h = `<div class="chips" role="group" aria-label="${t('filter_modes')}">${CHIP_MODES.map(modeChip).join('')}</div>`;
+  const active = Number(!allModes()) + Number(!!f.agencies) + Number(!!f.line) +
+    Number(!f.gps || !f.est || !f.sched) + Number(!f.showStops);
+  let h = `<div class="chips"><button type="button" class="chip mapfilter-open" data-act="open-filters" title="${t('tab_live')}" aria-label="${t('tab_live')}">
+    ${ic('tune')}<span>${t('tab_live')}</span>${active ? `<span class="badge">${active}</span>` : ''}</button></div>`;
   const act = [];
   if (f.line) act.push(`<button type="button" class="chip on" data-act="clear-line" aria-label="${t('clear_filter')}"><b>${esc(f.line.line)}</b> ${esc(agName(f.line.agency))}${ic('close', 'xs')}</button>`);
   if (f.agencies && f.agencies.size && f.agencies.size <= 3) f.agencies.forEach(a => act.push(`<button type="button" class="chip on" data-act="clear-agency" data-id="${esc(a)}" aria-label="${t('clear_filter')}">${esc(agName(a))}${ic('close', 'xs')}</button>`));
@@ -690,17 +694,24 @@ function renderHome(body) {
   let h = '';
   const imp = Object.values(S.agencies).filter(a => !a.ready).length;
   if (imp) h += `<div class="notice small">${t('importing')} (${imp})</div>`;
-  h += `<button type="button" class="btn primary block" data-act="locate">${ic('target')}${t('nearby')}</button>`;
   if (S.nearby) {
     h += `<h2>${t('nearby_title')}</h2>`;
     h += S.nearby.length ? S.nearby.map(s => stationRow(s, `${s.dist} ${t('m')}`)).join('') : `<div class="empty">${t('no_nearby')}</div>`;
   }
-  h += `<h2>${t('favorites')}</h2>`;
-  if (!S.favs.length) h += `<div class="empty">${t('no_favorites')}</div>`;
-  else h += S.favs.map((f, i) => `<div class="fav" data-act="station" data-agency="${esc(f.agency)}" data-id="${esc(f.station_id)}">
+  if (!S.favs.length && !S.nearby) {
+    h += `<section class="home-start">
+      <div class="home-start-icon">${ic('search', 'lg')}</div>
+      <div><b>${t('home_start_title')}</b><p class="small muted">${t('home_start_text')}</p></div>
+      <button type="button" class="btn primary block" data-act="focus-search">${ic('search')}${t('home_search')}</button>
+    </section>`;
+  } else if (S.favs.length) {
+    h += `<h2>${t('favorites')}</h2>` + S.favs.map((f, i) => `<div class="fav" data-act="station" data-agency="${esc(f.agency)}" data-id="${esc(f.station_id)}">
       <div class="row"><span class="mode-ic">${modeIcons(f.modes)}</span><div class="grow ellipsis"><b>${esc(f.name)}</b> <span class="muted small">${esc(agName(f.agency))}</span></div>
       <button type="button" class="star" data-act="unfav" data-i="${i}" title="${t('remove_fav')}" aria-label="${t('remove_fav')}">${ic('star')}</button></div>
       <div class="fav-next muted small" id="fav-${i}">…</div></div>`).join('');
+  } else {
+    h += `<h2>${t('favorites')}</h2><div class="empty">${t('no_favorites')}</div>`;
+  }
   body.innerHTML = h;
   loadFavNext();
 }
@@ -862,12 +873,14 @@ function alertVisible(a) {
   }
   return true;
 }
-function alertCard(a, compact) {
+function alertCard(a, compact, showAgency = true) {
   const url = alertText(a.url), head = alertText(a.header), desc = alertText(a.description);
+  const text = compact ? desc.slice(0, 240) : desc;
+  const description = desc ? `<div class="muted alert-description-text">${esc(text)}${compact && desc.length > 240 ? '…' : ''}</div>` : '';
   return `<div class="alert-card small">
-    <div class="alert-top">${ic('warn')}<b>${esc(a.agency_name)}</b>${(a.lines || []).length ? `<span class="muted">${esc(a.lines.slice(0, 6).join(', '))}${a.lines.length > 6 ? '…' : ''}</span>` : ''}</div>
+    <div class="alert-top">${ic('warn')}${showAgency ? `<b>${esc(a.agency_name)}</b>` : ''}${(a.lines || []).length ? `<span class="muted">${esc(a.lines.slice(0, 6).join(', '))}${a.lines.length > 6 ? '…' : ''}</span>` : ''}</div>
     ${head ? `<div>${esc(head)}</div>` : ''}
-    ${desc ? `<div class="muted" style="margin-top:3px">${esc(desc).slice(0, compact ? 240 : 600)}</div>` : ''}
+    ${description}
     ${a.end ? `<div class="muted">${t('until')} ${new Date(a.end * 1000).toLocaleString()}</div>` : ''}
     ${url ? `<div><a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${t('more')}${ic('link', 'xs')}</a></div>` : ''}</div>`;
 }
@@ -891,8 +904,19 @@ function drawAlerts() {
   const vis = S.alerts.filter(alertVisible);
   const rows = vis.filter(a => !q || fold(alertText(a.header) + ' ' + alertText(a.description) + ' ' + a.agency_name + ' ' + (a.lines || []).join(' ')).includes(q));
   const hidden = S.alerts.length - vis.length;
-  el.innerHTML = (hidden > 0 ? `<div class="small muted" style="margin-bottom:8px">${t('alerts_hidden').replace('{n}', hidden)}</div>` : '') +
-    (rows.length ? rows.slice(0, 200).map(a => alertCard(a, false)).join('') : `<div class="empty">${t('no_alerts')}</div>`);
+  const expanded = new Set($$('.alert-group[open]', el).map(g => g.dataset.agency));
+  const groups = new Map();
+  rows.slice(0, 200).forEach(a => {
+    if (!groups.has(a.agency)) groups.set(a.agency, []);
+    groups.get(a.agency).push(a);
+  });
+  const sorted = [...groups].sort((a, b) => b[1].length - a[1].length || a[1][0].agency_name.localeCompare(b[1][0].agency_name));
+  const visibleExpanded = sorted.some(([agency]) => expanded.has(agency));
+  const list = sorted.length ? sorted.map(([agency, alerts], i) =>
+    `<details class="alert-group" data-agency="${esc(agency)}"${expanded.has(agency) || (!visibleExpanded && i === 0 && (q || sorted.length === 1)) ? ' open' : ''}>
+      <summary><b>${esc(alerts[0].agency_name)}</b><span class="st">${t('alerts_group_count').replace('{n}', alerts.length)}</span></summary>
+      ${alerts.map(a => alertCard(a, false, false)).join('')}</details>`).join('') : `<div class="empty">${t('no_alerts')}</div>`;
+  el.innerHTML = (hidden > 0 ? `<div class="small muted" style="margin-bottom:8px">${t('alerts_hidden').replace('{n}', hidden)}</div>` : '') + list;
 }
 
 // ───────────────────────────────────────────────────────────── trip view
@@ -968,10 +992,12 @@ function renderLive(soft) {
       <span class="small muted num" id="kc-${k}"></span></label>`).join('')}</div>
     <h2>${t('filter_agencies')}</h2>
     <div class="row wrap" style="margin-bottom:8px"><button type="button" class="btn small" data-act="ag-all">${t('all')}</button><button type="button" class="btn small" data-act="ag-none">${t('none')}</button></div>
+    <input type="search" id="ag-q" value="${esc(S.agencyQuery)}" placeholder="${t('filter_agencies_search')}" autocomplete="off" aria-label="${t('filter_agencies_search')}">
     <div class="checks" id="ag-checks"></div>
     <div class="checks" style="margin-top:24px">
       <label><input type="checkbox" data-act="opt" data-opt="showStops" ${f.showStops ? 'checked' : ''}><span class="grow">${t('show_stops')}</span></label></div></div>`;
   updateLiveCounts();
+  $('#ag-q').oninput = e => { S.agencyQuery = e.target.value; updateLiveCounts(); };
 }
 function updateLiveCounts() {
   const el = $('#ag-checks'); if (!el) return;
@@ -982,13 +1008,14 @@ function updateLiveCounts() {
   });
   for (const k in kinds) { const e = $('#kc-' + k); if (e) e.textContent = kinds[k]; }
   // every operator, in one list: those with live vehicles first, then those drawn from the timetable, then the rest
-  const list = Object.values(S.agencies).filter(a => a.ready);
+  const q = fold(S.agencyQuery);
+  const list = Object.values(S.agencies).filter(a => a.ready && (!q || fold(a.name).includes(q)));
   const rank = a => live[a.id] ? 0 : theo[a.id] ? 1 : 2;
   const tag = a => live[a.id] ? `<span class="small tag live">${live[a.id]} ${t('live_vehicles')}</span>`
     : theo[a.id] ? `<span class="small tag">${theo[a.id]} ${t('sched_vehicles')}</span>` : `<span class="small muted">${t('no_vehicles')}</span>`;
-  el.innerHTML = list.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name)).map(a =>
+  el.innerHTML = list.length ? list.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name)).map(a =>
     `<label><input type="checkbox" data-act="ag" data-id="${esc(a.id)}" ${!S.filters.agencies || S.filters.agencies.has(a.id) ? 'checked' : ''}>
-    <span class="grow">${esc(a.name)}</span>${tag(a)}</label>`).join('');
+    <span class="grow">${esc(a.name)}</span>${tag(a)}</label>`).join('') : `<div class="empty">${t('no_operators')}</div>`;
   const vc = $('#veh-count'); if (vc) vc.textContent = S.vehicles.filter(vehicleVisible).length;
 }
 
@@ -1095,6 +1122,17 @@ function installBlock() {
   if (isIOS) return `<h2>${t('install_title')}</h2><p class="small muted" style="margin:0">${t('install_text')} ${t('install_ios')}</p>`;
   return '';
 }
+let infoProbeBusy = false;
+function drawInfoTable(d) {
+  if (S.view.name !== 'info') return;
+  S.agencies = Object.fromEntries(d.agencies.map(a => [a.id, a]));
+  renderMapFilter();
+  const st = s => s ? `<span class="st ${s.status}">${t('st_' + s.status)}${s.n ? ' ' + s.n : ''}</span>` : '<span class="muted">—</span>';
+  $('#info-t').innerHTML = `<table class="src"><tr><th>${t('src_operator')}</th><th>${t('src_veh')}</th><th>${t('src_trips')}</th><th>${t('src_alerts')}</th></tr>` +
+    byRegion(d.agencies).map(([r, l]) => `<tr class="region-row"><th colspan="4">${esc(regionName(r))}</th></tr>` + l.map(a => `<tr><td>${esc(a.name)}<div class="muted small">${a.ready ? (a.modes || []).map(m => modeSvg(m, 'sm')).join('') + ' ' + esc((a.gtfs_updated || '').slice(0, 16)) : (a.importing ? t('importing') : esc(a.error || ''))}</div>${a.rt.arrivals ? `<div class="muted small">${t('src_arrivals')}: ${st(a.rt.arrivals)}</div>` : ''}</td>
+    <td>${st(a.rt.vehicles)}</td><td>${st(a.rt.trips)}</td><td>${st(a.rt.alerts)}</td></tr>`).join('')).join('') + '</table>' +
+    `<p class="small muted">${t('updated_lbl')} ${clockS(d.time)}</p>`;
+}
 async function renderInfo(body) {
   body.innerHTML = `<h2>${t('language')}</h2>
     <div class="seg" role="group" aria-label="${t('language')}">${LANGS.map(([c, n]) =>
@@ -1103,14 +1141,13 @@ async function renderInfo(body) {
     <h2>${t('src_title')}</h2><p class="small muted" style="margin:0 0 8px">${t('src_intro')}</p><div id="info-t"><div class="empty">${t('loading')}</div></div>
     <p class="credit">${t('credit')}</p>`;
   try {
-    const d = await api('agencies', { probe: 1 });
-    S.agencies = Object.fromEntries(d.agencies.map(a => [a.id, a]));
+    const d = await api('agencies');
     if (S.view.name !== 'info') return;
-    const st = s => s ? `<span class="st ${s.status}">${t('st_' + s.status)}${s.n ? ' ' + s.n : ''}</span>` : '<span class="muted">—</span>';
-    $('#info-t').innerHTML = `<table class="src"><tr><th>${t('src_operator')}</th><th>${t('src_veh')}</th><th>${t('src_trips')}</th><th>${t('src_alerts')}</th></tr>` +
-      byRegion(d.agencies).map(([r, l]) => `<tr class="region-row"><th colspan="4">${esc(regionName(r))}</th></tr>` + l.map(a => `<tr><td>${esc(a.name)}<div class="muted small">${a.ready ? (a.modes || []).map(m => modeSvg(m, 'sm')).join('') + ' ' + esc((a.gtfs_updated || '').slice(0, 16)) : (a.importing ? t('importing') : esc(a.error || ''))}</div>${a.rt.arrivals ? `<div class="muted small">${t('src_arrivals')}: ${st(a.rt.arrivals)}</div>` : ''}</td>
-      <td>${st(a.rt.vehicles)}</td><td>${st(a.rt.trips)}</td><td>${st(a.rt.alerts)}</td></tr>`).join('')).join('') + '</table>' +
-      `<p class="small muted">${t('updated_lbl')} ${clockS(d.time)}</p>`;
+    drawInfoTable(d);
+    if (!infoProbeBusy) {
+      infoProbeBusy = true;
+      api('agencies', { probe: 1 }).then(drawInfoTable).catch(() => {}).finally(() => { infoProbeBusy = false; });
+    }
   } catch (e) { const el = $('#info-t'); if (el) el.innerHTML = `<div class="empty">${t('error')}</div>`; }
 }
 
@@ -1392,6 +1429,10 @@ document.addEventListener('click', ev => {
     case 'clear-line': S.filters.line = null; filtersChanged(); if (S.view.name === 'route') render(); break;
     case 'clear-agency': S.filters.agencies.delete(d.id); if (!S.filters.agencies.size) S.filters.agencies = null; filtersChanged(); break;
     case 'mode': toggleMode(d.mode); filtersChanged(); break;
+    case 'open-filters': setTab('live'); expandSheet(); break;
+    case 'focus-search':
+      if (isMobile()) setSheet('closed');
+      qEl.focus(); qEl.select(); break;
     case 'lang': setLang(d.lang, true); closeLangMenu(); break;
     case 'mapstyle': S.mapStyle = d.style; ls.set('mapStyle', d.style); applyBasemap(); renderLive(); break;
     case 'install': if (deferredInstall) { deferredInstall.prompt(); deferredInstall.userChoice.finally(() => { deferredInstall = null; if (S.view.name === 'info') render(); }); } break;

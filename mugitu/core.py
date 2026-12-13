@@ -227,7 +227,6 @@ def update_agency(slug):
 
 def updater_loop():
     os.makedirs(store.DB_DIR, exist_ok=True)
-    first = True
     while True:
         try:
             # each registry is independent: one being unreachable never blocks the other
@@ -248,7 +247,6 @@ def updater_loop():
                     list(ex.map(update_agency, slugs))
         except Exception:
             log.exception("updater loop")
-        first = False
         time.sleep(1800)
 
 

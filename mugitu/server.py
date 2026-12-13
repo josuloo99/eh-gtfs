@@ -262,7 +262,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the client navigated away or disconnected while this response was being sent
 
     def _security_headers(self):
         for k, v in SECURITY_HEADERS.items():

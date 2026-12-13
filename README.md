@@ -199,8 +199,8 @@ The dark style (Fiord) draws a few lighter rectangles over the open sea; they al
 
 ## Zoom levels
 
-All kinds of stops (bus, train, metro, tram, funicular) appear at the same zoom, 13. Live vehicles are drawn one by
-one from zoom 10; zoomed further out they are grouped into count bubbles (click one to zoom in), so the opening
+All kinds of stops (bus, train, metro, tram, funicular) appear from zoom 17. Live vehicles are drawn one by
+one from zoom 16; zoomed further out they are grouped into count bubbles (click one to zoom in), so the opening
 view of the whole territory shows where the service is running. Picking a line, a trip or up to three operators
 shows their vehicles one by one at any zoom. The thresholds are `STOP_MIN_ZOOM` and `VEHICLE_MIN_ZOOM` in
 `static/app.js`.
@@ -261,7 +261,7 @@ Keeping the load on lurraldebus.eus low (the page is ~400 kB, ~60 kB gzipped, an
 - One shared cache and one request per stop at a time, whatever the number of users: 30 s for a stop somebody
   opened, 100 s for the map tracker, 2 min for "no information" answers.
 - A stop view only calls the site when the timetable has a bus there in the next ~75 minutes.
-- The map tracker runs only while a client shows buses (zoom >= 11, or a line/operator filter) and only covers
+- The map tracker runs only while a client shows buses (zoom >= 16, or a line/operator filter) and only covers
   trips that reach the visible area. It picks the fewest stops that see every active trip (greedy set cover),
   e.g. roughly 20 stops for a city view and 58 for the whole province, refreshed every 2 minutes at most.
 - Token bucket (default 1 request/s, 2 parallel connections) with part of the budget reserved for users, so the
