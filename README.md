@@ -199,8 +199,8 @@ The dark style (Fiord) draws a few lighter rectangles over the open sea; they al
 
 ## Zoom levels
 
-All kinds of stops (bus, train, metro, tram, funicular) appear from zoom 17. Live vehicles are drawn one by
-one from zoom 16; zoomed further out they are grouped into count bubbles (click one to zoom in), so the opening
+All kinds of stops (bus, train, metro, tram, funicular) appear from zoom 16. Live vehicles are drawn one by
+one from zoom 15; zoomed further out they are grouped into count bubbles (click one to zoom in), so the opening
 view of the whole territory shows where the service is running. Picking a line, a trip or up to three operators
 shows their vehicles one by one at any zoom. The thresholds are `STOP_MIN_ZOOM` and `VEHICLE_MIN_ZOOM` in
 `static/app.js`.

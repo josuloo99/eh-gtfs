@@ -54,8 +54,8 @@ const POLL_VIEW_MS = 20000;
 // Zoom thresholds, the same for every mode. Stops: shown from this zoom, whatever they serve (bus, train, metro...).
 // Live vehicles: drawn one by one from VEHICLE_MIN_ZOOM; zoomed further out they are grouped into count bubbles,
 // so the opening view of the whole territory is never empty.
-const STOP_MIN_ZOOM = 17;
-const VEHICLE_MIN_ZOOM = 16;
+const STOP_MIN_ZOOM = 16;
+const VEHICLE_MIN_ZOOM = 15;
 const CLUSTER_PX = 76;        // size of the grid cell of a vehicle bubble, in screen pixels
 
 /** Languages in the order shown in the selectors: Euskara, Español, Français, English. */
