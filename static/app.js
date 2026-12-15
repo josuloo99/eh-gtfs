@@ -629,7 +629,20 @@ function back() {
   if (S.view.vid) S.selVeh = S.view.vid;
   render();
 }
-window.addEventListener('popstate', () => { if (S.hist.length) back(); else setHash(); });
+let lastPlanHash = '', lastPlanHashAt = 0;
+function openSharedPlanHash(raw = location.hash || '') {
+  if (!raw.startsWith('#plan&')) { lastPlanHash = ''; return false; }
+  const now = Date.now();
+  if (raw === lastPlanHash && now - lastPlanHashAt < 500) return true;   // popstate + hashchange for one navigation
+  lastPlanHash = raw; lastPlanHashAt = now;
+  planFromHash(new URLSearchParams(raw.slice(6)));
+  return true;
+}
+window.addEventListener('popstate', () => {
+  if (openSharedPlanHash()) return;
+  if (S.hist.length) back(); else setHash();
+});
+window.addEventListener('hashchange', () => { openSharedPlanHash(); });
 const DETAIL_VIEWS = ['station', 'trip', 'vehicle', 'route'];
 /** Leave a station / trip / vehicle / line view and show the whole network again. */
 function closeDetail() {
@@ -675,6 +688,10 @@ function updateTitle() {
 }
 function setHash() {
   const v = S.view;
+  if (v.name === 'plan') {    // the planner keeps/refreshes its own #plan&… link
+    if (!(location.hash || '').startsWith('#plan&')) history.replaceState(null, '', location.pathname);
+    return;
+  }
   let h = '';
   if (v.name === 'station') h = '#s=' + encodeURIComponent(v.agency + '|' + v.id + (v.date ? '|' + v.date : ''));
   else if (v.name === 'route') h = '#r=' + encodeURIComponent(v.agency + '|' + v.route);
@@ -1552,7 +1569,9 @@ async function loadAgencies() {
   } catch (e) { return true; }
 }
 async function boot() {
-  const raw = location.hash || '', h = decodeURIComponent(raw.slice(1));
+  const raw = location.hash || '';
+  let h = '';
+  try { h = decodeURIComponent(raw.slice(1)); } catch (e) { h = raw.slice(1); }
   planInit();
   $('#btn-locate').innerHTML = ic('target');
   $('#search-ic').innerHTML = ic('search');
@@ -1575,6 +1594,6 @@ async function boot() {
   if (h.startsWith('s=')) { const [a, id, dt] = h.slice(2).split('|'); if (a && id) openStation(a, id, /^\d{8}$/.test(dt || '') ? dt : null); }
   else if (h.startsWith('r=')) { const [a, id] = h.slice(2).split('|'); if (a && id) openRoute(a, id); }
   else if (h.startsWith('t=')) { const [a, id, dt] = h.slice(2).split('|'); if (a && id) openTrip(a, id, dt || '', !!dt); }
-  else if (raw.startsWith('#plan&')) planFromHash(new URLSearchParams(raw.slice(6)));   // a shared journey
+  else openSharedPlanHash(raw);   // a shared journey
 }
 boot();

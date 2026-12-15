@@ -92,7 +92,7 @@ def api(path, q):
     if path == "/api/station":
         # one station by id (name, position, modes): what a shared journey link needs to show its two ends
         slug = _s(q, "agency")
-        st = core.DBS[slug].station(_s(q, "station")) if slug in core.DBS else None
+        st = core.DBS[slug].station(_s(q, "station")) if slug in core.DBS and core.AGENCIES[slug]["ready"] else None
         if not st:
             return {"error": "unknown station"}
         return {"station": {k: st[k] for k in ("station_id", "name", "lat", "lon", "modes") if k in st} | {"agency": slug}}

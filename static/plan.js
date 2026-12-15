@@ -193,7 +193,7 @@ function planClear(end) {
   const i = $('#pf-' + end); if (i) { i.value = ''; i.focus(); }
   const c = $(`[data-act=plan-clear][data-end=${end}]`); if (c) c.hidden = true;
   pl.res = null; pl.err = null; planReq++; pl.busy = false;
-  planRoute.clearLayers(); drawPlanEnds(); drawPlanRes();
+  planRoute.clearLayers(); drawPlanEnds(); drawPlanRes(); syncPlanUrl();
 }
 
 /** Start and destination on the map: a ring and a pin; pinned points can be dragged to fine-tune them. */
@@ -316,7 +316,7 @@ function planSetMode(m) {
 
 // ───────────────────────────────────────────────────────────── searching
 async function planSearch(o = {}) {
-  if (!pl.from || !pl.to) { pl.res = null; pl.err = null; drawPlanRes(); return; }
+  if (!pl.from || !pl.to) { pl.res = null; pl.err = null; drawPlanRes(); syncPlanUrl(); return; }
   const my = ++planReq, w = pl.when;
   const p = { from: epSpec(pl.from), to: epSpec(pl.to), from_name: epLabel(pl.from), to_name: epLabel(pl.to), max_walk: pl.maxWalk, lang: S.lang };
   if (o.more) {
@@ -354,10 +354,12 @@ async function planSearch(o = {}) {
     }
     drawPlanRes();
     if (!o.more) planDrawSelected(!o.silent);
+    syncPlanUrl();
   } catch (e) {
     if (my !== planReq) return;
     pl.busy = pl.moreBusy = false;
     if (!o.silent) { pl.err = 'bad'; drawPlanRes(); }
+    syncPlanUrl();
   }
 }
 
@@ -527,9 +529,15 @@ function planShare(key) {
   const j = pl.res && pl.res.journeys.find(x => jKey(x) === key);
   if (j && pl.from && pl.to) sendShare(planShareText(j), planShareUrl(j));
 }
+/** Keep the address bar on a shareable link for the selected journey while the planner is open. */
+function syncPlanUrl() {
+  if (S.view.name !== 'plan') return;
+  const j = pl.res && pl.res.journeys.find(x => jKey(x) === pl.selKey);
+  history.replaceState(null, '', j && pl.from && pl.to ? planShareUrl(j) : location.pathname);
+}
 /** boot() calls this for a "#plan&…" link made by planShareUrl(). */
 async function planFromHash(p) {
-  const end = async (k, which) => {
+  const end = async k => {
     const v = p.get(k) || '', c = v.indexOf(':');
     if (c > 0 && !/^-?[\d.]+,/.test(v)) {                     // a station
       try {
@@ -541,16 +549,14 @@ async function planFromHash(p) {
     if (!isFinite(lat) || !isFinite(lon) || (!lat && !lon)) return null;
     const name = p.get(k + 'n');
     if (name) return { kind: 'place', lat, lon, label: name };
-    const ep = { kind: 'll', lat, lon, label: t('plan_pinned') };
-    pinLabel(lat, lon).then(label => {
-      ep.label = label;
-      const i = $('#pf-' + which);
-      if (i && pl[which] === ep && pl.field !== which) i.value = label;
-    });
-    return ep;
+    return { kind: 'll', lat, lon, label: await pinLabel(lat, lon) };
   };
-  const [from, to] = await Promise.all([end('f', 'from'), end('t', 'to')]);
-  if (!from || !to) return;
+  const [from, to] = await Promise.all([end('f'), end('t')]);
+  if (!from || !to) {
+    toast(t('plan_bad'));
+    if ((location.hash || '').startsWith('#plan&')) history.replaceState(null, '', location.pathname);
+    return;
+  }
   const at = p.get('at') || '', w = +p.get('w');
   if (/^\d{12}$/.test(at)) pl.when = { mode: 'dep', date: at.slice(0, 8), time: at.slice(8, 10) + ':' + at.slice(10) };
   if ([500, 1000, 2000].includes(w)) pl.maxWalk = w;
@@ -567,6 +573,7 @@ function planAct(a, d, el) {
     case 'plan-sel': {
       pl.selKey = d.key; pl.open = {};
       drawPlanRes(); planDrawSelected(true);
+      syncPlanUrl();
       if (isMobile() && sheetEl.dataset.state === 'full') setSheet('half');
       break;
     }

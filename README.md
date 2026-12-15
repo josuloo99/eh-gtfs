@@ -376,7 +376,9 @@ and the app finds how to get there by walking and by every operator's services, 
   "Later options" look further. A journey that is not today says which day it is.
 - **Result**: up to a handful of options (fastest, fewest changes, the next departures), each with its legs, stops,
   live delay, the service alerts of its lines, walking directions (turn by turn, in the interface language) and the
-  route on the map. A direct walk is offered when it is short.
+  route on the map. A direct walk is offered when it is short. The selected option has a share button which copies
+  (or hands to the native share sheet) a text summary and a `#plan&…` link that reopens the same ends, time, walk
+  limit and selected journey; the address bar keeps that link while the planner is open.
 
 ### How it works
 
@@ -422,6 +424,8 @@ app with `VALHALLA_URL=http://127.0.0.1:8002 python3 server.py` (that is also th
   and time and `live=1` keeps live data when paging. Returns the journeys (legs, times, shapes, steps, alerts) or an
   `error` (`no_route`, `no_stops_near`, `out_of_area`, `date_out_of_range`, `warming_up`, ...).
 - `GET /api/geocode?q=<text>` (towns, neighbourhoods and stops) or `?lat=&lon=` (the place a point is near).
+- `GET /api/station?agency=<operator>&station=<station id>`: name, position and modes of one station, used when
+  opening a shared journey link.
 - `GET /api/plan_status`: whether the timetable index is ready and which walking engine is in use.
 
 ### The gazetteer
