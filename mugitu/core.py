@@ -1198,6 +1198,18 @@ def departures(slug, station_id, kind="dep", limit=15, now=None, line=None):
     return res
 
 
+def day_departures(slug, station_id, kind="dep", now=None, line=None):
+    """Every remaining call at a station for the rest of the local calendar day, with live data merged in.
+    Used by the station screen for today's full timetable: no earlier services are returned."""
+    ts = int(now or time.time())
+    day = datetime.fromtimestamp(ts, TZ).date()
+    start, end = service_midnight(day), service_midnight(day + timedelta(days=1))
+    res = departures(slug, station_id, kind, limit=SCHEDULE_MAX_ROWS, now=now, line=line)
+    if res is None:
+        return None
+    return [it for it in res if start <= it["sched"] < end][:SCHEDULE_MAX_ROWS]
+
+
 def _departures_merged(slugs, station_id, kind, limit, now, line=None):
     """line = set of (operator slug, route id): only the services of those lines."""
     out, found = [], False

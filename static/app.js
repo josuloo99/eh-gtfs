@@ -761,11 +761,14 @@ async function renderStation(body) {
   const my = ++depReq;
   if (!v.data) body.innerHTML = `<div class="empty">${t('loading')}</div>`;
   try {
-    // live: with a line picked the server returns only that line; otherwise it also sends the lines of the stop for the chips
-    const params = { agency: v.agency, station: v.id, kind: 'dep', limit: 20 };
+    // live today is the whole calendar day: with a line picked the server filters it, otherwise it also sends all lines for the chips
+    const params = { agency: v.agency, station: v.id, kind: 'dep' };
     if (v.date) params.date = v.date;
-    else if (v.lineSel && v.lineSel.size) params.line = [...v.lineSel];
-    else params.lines = '1';
+    else {
+      params.whole_day = '1';
+      if (v.lineSel && v.lineSel.size) params.line = [...v.lineSel];
+      else params.lines = '1';
+    }
     const d = await api('departures', params);
     if (my !== depReq || S.view !== v) return;
     if (d.error === 'date_out_of_range' && v.date) { v.range = d.range; v.date = null; v.data = null; toast(t('date_out_of_range')); return renderStation(body); }
@@ -803,6 +806,7 @@ function drawStationHeader(body) {
     return;
   }
   h += lineChips(v0.chipItems, v0.lineSel);
+  if (d.whole_day && d.items.length) h += `<div class="small muted" style="margin:8px 0 2px">${t('services_n').replace('{n}', d.items.length)}</div>`;
   h += `<div id="dep-list">${depList(d)}</div>`;
   if ((d.alerts || []).length) h += `<details class="alerts-fold"><summary>${ic('warn')}${t('tab_alerts')} (${d.alerts.length})</summary>${d.alerts.map(a => alertCard(a, true)).join('')}</details>`;
   h += refreshRow(`${t('updated_lbl')} ${clockS(d.time)}`);
@@ -851,18 +855,23 @@ function schedList(d) {
 }
 function scrollToUpcoming(body) {
   const el = $('#upcoming'); if (!el) return;
-  body.scrollTop = el.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop - 8;
+  let head = el.previousElementSibling;
+  while (head && !head.matches('h3.region.hourh')) head = head.previousElementSibling;
+  const padTop = parseFloat(getComputedStyle(body).paddingTop) || 0;
+  const offset = (head ? head.offsetHeight : 0) + padTop + 8;
+  body.scrollTop = el.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop - offset;
 }
 function depList(d) {
-  if (!d.items.length) return `<div class="empty">${t('no_deps')}</div>`;
+  if (!d.items.length) return `<div class="empty">${t(d.whole_day ? 'no_service_date' : 'no_deps')}</div>`;
   const now = nowTs();
   const sharing = S.view.name === 'station' && S.view.share;
-  return d.items.map((it, i) => {
+  let h = '';
+  for (const [i, it] of d.items.entries()) {
     const mins = Math.round((it.expected - now) / 60);
     const big = mins < 1 ? t('now') : mins < 60 ? mins + ' ' + t('min') : clock(it.expected);
     const late = it.delay >= 300;
-    let tag;
     const dl = Math.abs(it.delay) >= 60 ? `<span class="tag"><span class="${late ? 'late' : ''}">${esc(fmtDelay(it.delay))}</span></span>` : '';
+    let tag;
     if (it.cancelled) tag = `<span class="tag late">${t(it.skipped ? 'not_served' : 'cancelled')}</span>`;
     else if (it.rt === 'rt') tag = `<span class="tag live">${t('live')}</span>${dl}`;
     else if (it.rt === 'est') tag = `<span class="tag est">${t('estimated')}</span>${dl}`;
@@ -870,10 +879,11 @@ function depList(d) {
     tag += flagTags(it.flags);
     if (it.occupancy != null) tag += occChip(it.occupancy);
     const second = mins < 60 && mins >= 1 ? `<div class="muted small">${clock(it.expected)}</div>` : (Math.abs(it.delay) >= 60 ? `<div class="muted small">${t('sched_short')} ${clock(it.sched)}</div>` : '');
-    return `<div class="dep${it.cancelled ? ' cancelled' : ''}" ${sharing ? `data-act="share-pick" data-i="${i}"` : 'data-act="trip"'} data-agency="${esc(it.agency || S.view.agency)}" data-trip="${esc(it.trip_id)}" data-date="${esc(it.date)}">
+    h += `<div class="dep${it.cancelled ? ' cancelled' : ''}" ${sharing ? `data-act="share-pick" data-i="${i}"` : 'data-act="trip"'} data-agency="${esc(it.agency || S.view.agency)}" data-trip="${esc(it.trip_id)}" data-date="${esc(it.date)}">
       ${badge(it)}<div class="grow"><div class="dest ellipsis">${esc(it.headsign || it.line)}</div><div class="tags">${tag}</div></div>
       <div class="when"><div class="big${mins < 3 && !it.cancelled ? ' soon' : ''}">${big}</div>${second}</div></div>`;
-  }).join('');
+  }
+  return h;
 }
 
 // ───────────────────────────────────────────────────────────── alerts

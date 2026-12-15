@@ -225,13 +225,15 @@ Changing `store.IMPORT_TAG` re-imports every operator, the old database serving 
 
 ## Timetable for another date
 
-The station and line views have a date bar at the top. In a station, today means live data; picking
-another date shows that day's theoretical timetable (no real-time data is merged). The line view
-always shows the timetable of its date (today by default); trips opened from it show the same date.
+The station and line views have a date bar at the top. In a station, today shows every remaining scheduled service
+of the calendar day from now onward with live data merged in; picking another date shows that day's theoretical
+timetable (no real-time data is merged). The line view always shows the timetable of its date
+(today by default); trips opened from it show the same date.
 The selectable range is today minus `SCHEDULE_PAST_DAYS` (default 7) to today plus `SCHEDULE_FUTURE_DAYS`
 (default 60), narrowed to the period each operator's published GTFS covers (calendar and calendar_dates),
 so it is often shorter, e.g. Euskotren publishes about 6 weeks.
-API: `/api/departures?...&date=YYYYMMDD`, `/api/route_schedule?agency&route&date`, `/api/trip?...&sched=1`.
+API: `/api/departures?...&whole_day=1` (today's full day with live data), `/api/departures?...&date=YYYYMMDD`
+(theoretical timetable), `/api/route_schedule?agency&route&date`, `/api/trip?...&sched=1`.
 
 ## Lurraldebus live arrivals
 
