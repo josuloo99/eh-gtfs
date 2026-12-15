@@ -347,7 +347,8 @@ async function planSearch(o = {}) {
     } else {
       pl.err = null; pl.noLater = pl.noEarlier = false;
       pl.res = d;
-      const keep = pl.selKey && d.journeys.find(j => jKey(j) === pl.selKey);
+      const keep = (pl.selHash && d.journeys.find(j => jHash(j) === pl.selHash)) || (pl.selKey && d.journeys.find(j => jKey(j) === pl.selKey));
+      pl.selHash = null;
       pl.selKey = jKey(keep || d.journeys.find(j => j.fastest) || d.journeys[0] || { sig: null });
       pl.open = o.silent ? pl.open : {};
     }
@@ -377,7 +378,7 @@ function jCard(j) {
       <span class="jt"><b class="num">${clock(j.leave)}</b><span class="jto">${ic('chev')}</span><b class="num">${clock(j.arrive)}</b>${next}<span class="jdur num">${esc(fmtDur(j.dur))}</span></span>
       <span class="jlegs">${legChips(j)}</span>
       <span class="jmeta">${day ? `<span class="jday">${esc(day)}</span>` : ''}${tr ? `<span>${esc(tr)}</span>` : ''}<span>${esc(wk)}</span>${j.live ? `<span class="tag live">${esc(t('live'))}</span>` : ''}${j.fastest && !j.walk_only ? `<span class="jtag">${esc(t('plan_fastest'))}</span>` : ''}</span>
-    </button>${open ? jDetail(j) : ''}</div>`;
+    </button>${open ? `<button type="button" class="btn small icon-only jshare" data-act="plan-share" data-key="${key}" title="${esc(t('share'))}" aria-label="${esc(t('share'))}">${ic('share')}</button>` + jDetail(j) : ''}</div>`;
 }
 function stepText(s) {
   let txt = t('s_' + s.k).replace('{n}', s.exit || '');
@@ -466,6 +467,97 @@ function planDrawSelected(fit) {
   if (fit && bounds.length) fitTo(L.latLngBounds(bounds));
 }
 
+// ───────────────────────────────────────────────────────────── sharing a journey
+/** A short id of a journey (FNV-1a of its trips, base 36) so a link can say which option to select. */
+function jHash(j) {
+  let h = 0x811c9dc5;
+  for (const c of jKey(j)) h = Math.imul(h ^ c.charCodeAt(0), 0x01000193);
+  return (h >>> 0).toString(36);
+}
+/** Like encodeURIComponent, but leaves alone the characters a URL fragment allows as they are (shorter, readable links). */
+const encFrag = s => encodeURIComponent(s).replace(/%(2C|3A|40|2F)/gi, m => decodeURIComponent(m));
+/** A link that reopens the directions screen with the same two ends, leaving at the journey's time, with that journey selected.
+    An end is "agency:station_id" (name and position are looked up on arrival) or "lat,lon" (+ the name of a searched place). */
+function planShareUrl(j) {
+  const p = [];
+  for (const [k, ep] of [['f', pl.from], ['t', pl.to]]) {
+    if (ep.kind === 'station') p.push(k + '=' + encFrag(ep.agency + ':' + ep.station_id));
+    else {
+      p.push(k + '=' + ep.lat.toFixed(4) + ',' + ep.lon.toFixed(4));            // ~10 m: plenty for a start or a destination
+      if (ep.kind === 'place') p.push(k + 'n=' + encFrag(ep.label));            // pinned points and "my location" are named on arrival
+    }
+  }
+  const r = j.legs.find(l => l.type === 'ride');            // a live delay must not push the link past the timetabled departure
+  const late = r && r.dep_s ? Math.max(0, r.dep - r.dep_s) : 0;
+  const d = new Date((j.leave - late) * 1000);
+  p.push('at=' + dateToYmd(d) + pad(d.getHours()) + pad(d.getMinutes()));
+  if (pl.maxWalk !== 1000) p.push('w=' + pl.maxWalk);
+  p.push('j=' + jHash(j));
+  return location.origin + location.pathname + '#plan&' + p.join('&');
+}
+/** Weekday names, Sunday first; spelled out because some browsers' Intl data has no Basque. */
+const SHARE_WEEKDAYS = {
+  eu: ['igandea', 'astelehena', 'asteartea', 'asteazkena', 'osteguna', 'ostirala', 'larunbata'],
+  es: ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'],
+  en: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
+  fr: ['dimanche', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi'],
+};
+/** The day of a journey as people write it in each language: "2026/12/06, igandea", "Domingo, 2026/12/06", ... */
+function shareDay(ts) {
+  const d = new Date(ts * 1000), lang = S.lang;
+  const wd = (SHARE_WEEKDAYS[lang] || SHARE_WEEKDAYS.eu)[d.getDay()], Wd = wd.charAt(0).toUpperCase() + wd.slice(1);
+  const y = d.getFullYear(), m = pad(d.getMonth() + 1), dd = pad(d.getDate());
+  if (lang === 'es') return `${Wd}, ${y}/${m}/${dd}`;
+  if (lang === 'en') return `${Wd}, ${dd}/${m}/${y}`;
+  if (lang === 'fr') return `${Wd} ${dd}/${m}/${y}`;
+  return `${y}/${m}/${dd}, ${wd}`;
+}
+const MODE_EMOJI = { bus: '🚌', train: '🚆', metro: '🚇', tram: '🚊', funicular: '🚞', ferry: '⛴️' };
+function planShareText(j) {
+  const lines = [`🧭 ${epLabel(pl.from)} → ${epLabel(pl.to)} (${fmtDur(j.dur)} · ${shareDay(j.leave)})`, ''];
+  j.legs.forEach((l, k) => {
+    const prev = j.legs[k - 1], from = k === 0 ? epLabel(pl.from) : l.from.name || (prev && prev.to.name) || '';
+    const what = l.type === 'walk' ? `${t('plan_walk')} ${fmtDur(l.secs)} (${fmtM(l.m)})` : `${l.line || ''} → ${l.headsign || ''}`.trim();
+    lines.push(`● ${l.type === 'walk' ? '🚶' : MODE_EMOJI[l.mode] || MODE_EMOJI.bus} ${clock(l.dep)} ${from} - ${what}`);
+  });
+  lines.push(`● 🏁 ${clock(j.arrive)} ${epLabel(pl.to)}`, '');   // the empty line separates the link that sendShare() adds
+  return lines;
+}
+function planShare(key) {
+  const j = pl.res && pl.res.journeys.find(x => jKey(x) === key);
+  if (j && pl.from && pl.to) sendShare(planShareText(j), planShareUrl(j));
+}
+/** boot() calls this for a "#plan&…" link made by planShareUrl(). */
+async function planFromHash(p) {
+  const end = async (k, which) => {
+    const v = p.get(k) || '', c = v.indexOf(':');
+    if (c > 0 && !/^-?[\d.]+,/.test(v)) {                     // a station
+      try {
+        const d = await api('station', { agency: v.slice(0, c), station: v.slice(c + 1) });
+        return d.station ? stationEp(Object.assign(d.station, { agency_name: agName(d.station.agency) })) : null;
+      } catch (e) { return null; }
+    }
+    const [lat, lon] = v.split(',').map(Number);
+    if (!isFinite(lat) || !isFinite(lon) || (!lat && !lon)) return null;
+    const name = p.get(k + 'n');
+    if (name) return { kind: 'place', lat, lon, label: name };
+    const ep = { kind: 'll', lat, lon, label: t('plan_pinned') };
+    pinLabel(lat, lon).then(label => {
+      ep.label = label;
+      const i = $('#pf-' + which);
+      if (i && pl[which] === ep && pl.field !== which) i.value = label;
+    });
+    return ep;
+  };
+  const [from, to] = await Promise.all([end('f', 'from'), end('t', 'to')]);
+  if (!from || !to) return;
+  const at = p.get('at') || '', w = +p.get('w');
+  if (/^\d{12}$/.test(at)) pl.when = { mode: 'dep', date: at.slice(0, 8), time: at.slice(8, 10) + ':' + at.slice(10) };
+  if ([500, 1000, 2000].includes(w)) pl.maxWalk = w;
+  pl.selHash = p.get('j') || null;          // planSearch() selects that journey when it comes back
+  openPlan({ from, to });
+}
+
 // ───────────────────────────────────────────────────────────── actions (called by app.js for data-act="plan-*")
 function planAct(a, d, el) {
   switch (a) {
@@ -481,6 +573,7 @@ function planAct(a, d, el) {
     case 'plan-toggle': pl.open[d.id] = !pl.open[d.id]; drawPlanRes(); break;
     case 'plan-more': planSearch({ more: d.dir }); break;
     case 'plan-refresh': planSearch(); break;
+    case 'plan-share': planShare(d.key); break;
     case 'plan-pick-sug': { const ep = pl.sug[+d.i]; if (ep && pl.field) planSetEnd(pl.field, ep); break; }
     case 'plan-locate': { const end = d.end; planCloseSug(); planLocate(end); break; }
     case 'plan-pick': planPickStart(d.end); break;

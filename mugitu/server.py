@@ -89,6 +89,13 @@ def api(path, q):
         return {**extra, "station": dict(st, agency=slug, agency_name=names, modes=modes or st["modes"]), "kind": kind,
                 "time": int(time.time()), "items": res or [], "rt_status": rt_status, "range": lim,
                 "alerts": [a for p in peers for a in core.alerts(p) if _alert_applies(a, p, sid, [i for i in (res or []) if i["agency"] == p])]}
+    if path == "/api/station":
+        # one station by id (name, position, modes): what a shared journey link needs to show its two ends
+        slug = _s(q, "agency")
+        st = core.DBS[slug].station(_s(q, "station")) if slug in core.DBS else None
+        if not st:
+            return {"error": "unknown station"}
+        return {"station": {k: st[k] for k in ("station_id", "name", "lat", "lon", "modes") if k in st} | {"agency": slug}}
     if path == "/api/trip":
         slug = _s(q, "agency")
         if slug not in core.DBS:
