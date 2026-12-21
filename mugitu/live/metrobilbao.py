@@ -10,6 +10,9 @@ The module is deliberately defensive: an answer without the known `platforms.Pla
 failure (the site changed), valid empty platforms as "no trains". All callers share a cache, one request per station
 at a time, a token-bucket rate limit and a circuit breaker with exponential back-off.
 
+Being polite: requests share one token bucket, background tracker requests leave a reserved share for
+interactive station views, answers are cached and repeated failures pause the client with exponential back-off.
+
 Environment: METRO_BILBAO_LIVE=0 switches it off; METRO_BILBAO_RATE sets requests per second (default 1.0);
 METRO_BILBAO_LANGUAGE sets the lang query parameter (default eu).
 """
@@ -44,6 +47,7 @@ def _env_float(name, default):
 
 RATE = _env_float("METRO_BILBAO_RATE", 1.0)
 BURST = 2
+BG_RESERVE = 1               # tokens background requests must leave for interactive ones
 MAX_PARALLEL = 1
 TIMEOUT = 12
 TTL_OK = 30                 # an answer with trains is reused for this long (s)
@@ -153,7 +157,7 @@ class Client:
     def peek(self, code):
         return self.cache.get(str(code))
 
-    def get(self, code, max_age=TTL_OK, wait=4.0):
+    def get(self, code, max_age=TTL_OK, background=False, wait=4.0):
         """Live departures of a station code: {status, arrivals, fetched, stale} or None."""
         if not ENABLED or not valid_code(code):
             return None
@@ -173,7 +177,7 @@ class Client:
             stale = hit if hit and now - hit["fetched"] <= STALE_MAX else None
             if now < self.open_until:
                 return dict(stale, stale=True) if stale else None
-            if not self.bucket.take(wait):
+            if not self.bucket.take(wait, BG_RESERVE if background else 0):
                 return dict(stale, stale=True) if stale else None
             with self.slots:
                 t0 = time.time()

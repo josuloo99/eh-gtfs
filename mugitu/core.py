@@ -719,6 +719,7 @@ def lb_note_view(s, w, n, e):
     if not covered:
         _lb_wake.set()     # a new area: do not wait for the end of the current tracker cycle
         _bz_wake.set()
+        _mb_wake.set()
 
 
 def _lb_active_views(now):
@@ -1341,12 +1342,16 @@ def db_tracker_loop():
 # Metro Bilbao's website API gives the next trains at each station (line, destination, minutes and expected local
 # time with seconds), addressed by the three-letter station code already stored in the GTFS stops. Predictions have
 # no vehicle id, so they are matched to scheduled trips by time and destination and stored as synthetic updates,
-# like Dbus/Lurraldebus. Only the station's stop-arrival service is used here; map positions keep using the existing
-# GTFS-RT vehicle feed.
+# like Lurraldebus/Dbus. The station view and the map's estimated vehicles both use this service: there is no
+# public per-vehicle GPS endpoint, so vehicles are placed by interpolating between the live station calls.
 
 MB_SLUG = "metro_bilbao"
 MB_OBS_TTL = 240
 MB_USER_AGE = 30
+MB_TRACK_AGE = 90
+MB_TRACK_AHEAD = 25 * 60
+MB_CYCLE = 20
+MB_MAX_POLL = int(os.environ.get("METRO_BILBAO_MAX_STOPS", "30"))
 MB_EARLY, MB_LATE = 25 * 60, 60 * 60
 MB_MAX_COST = 30
 
@@ -1356,6 +1361,8 @@ _mb_lock = threading.Lock()
 _mb_ver = [0]
 _mb_tus_cache = {}
 _mb_station_cache = {}
+_mb_stations_cache = {}
+_mb_wake = threading.Event()
 
 
 def is_mb(slug):
@@ -1377,6 +1384,24 @@ def _mb_station_info(station_id):
             r = db.q("SELECT stop_id, code FROM stops WHERE parent=? AND code<>'' LIMIT 1", (station_id,))
         _mb_station_cache[key] = (str(r[0][0]), str(r[0][1]).strip().upper()) if r else None
     return _mb_station_cache[key]
+
+
+def _mb_stations():
+    """Platform stop_id -> {station_id, lat, lon, code} for the stations with an API code."""
+    if MB_SLUG not in DBS or not AGENCIES.get(MB_SLUG, {}).get("ready"):
+        return {}
+    db = DBS[MB_SLUG]
+    key = (MB_SLUG, db.version)
+    if key not in _mb_stations_cache:
+        if len(_mb_stations_cache) > 20:
+            _mb_stations_cache.clear()
+        out = {}
+        for r in db.q("SELECT ss.station_id, ss.stop_id, st.lat, st.lon, st.code FROM stop_station ss "
+                      "JOIN stops st ON st.stop_id=ss.stop_id WHERE st.code<>''"):
+            out[str(r["stop_id"])] = {"station_id": str(r["station_id"]), "lat": r["lat"], "lon": r["lon"],
+                                       "code": str(r["code"]).strip().upper()}
+        _mb_stations_cache[key] = out
+    return _mb_stations_cache[key]
 
 
 def _mb_candidates(stop_id, exp):
@@ -1463,13 +1488,13 @@ def mb_ingest(res):
     return len(matches)
 
 
-def mb_fetch(station_id, max_age=MB_USER_AGE):
+def mb_fetch(station_id, max_age=MB_USER_AGE, background=False):
     """Cached live result for a Metro Bilbao station (ingesting it once). Returns (result, freshly_ingested)."""
     info = _mb_station_info(station_id)
     if not info or not metrobilbao.ENABLED:
         return None, False
     stop_id, code = info
-    res = MB.get(code, max_age=max_age)
+    res = MB.get(code, max_age=max_age, background=background, wait=5.0 if background else 4.0)
     if res and not res.get("stale") and not res.get("_mb_ing"):
         res["_mb_ing"] = True
         res["stop_id"] = stop_id
@@ -1479,6 +1504,80 @@ def mb_fetch(station_id, max_age=MB_USER_AGE):
 
 def mb_refresh_station(station_id):
     return mb_fetch(station_id)[1]
+
+
+def _mb_known_empty(code, now):
+    r = MB.peek(code)
+    return bool(r and r["status"] == "empty" and now - r["fetched"] < metrobilbao.TTL_EMPTY)
+
+
+def mb_plan(now=None, limit=None, views=None):
+    """Smallest practical set of Metro Bilbao stations to poll so every active trip is seen from its live calls."""
+    now = now or time.time()
+    views = _lb_active_views(now) if views is None else views
+    if not views or MB_SLUG not in DBS:
+        return []
+
+    def watched(pos):
+        return any(s - LB_VIEW_PAD <= pos[0] <= n + LB_VIEW_PAD and w - LB_VIEW_PAD <= pos[1] <= e + LB_VIEW_PAD
+                   for s, w, n, e in views)
+    db = DBS[MB_SLUG]
+    stops = _mb_stations()
+    spans = _lb_trip_spans(MB_SLUG)
+    trips = []
+    for d in candidate_days(now):
+        active = db.active_services(d)
+        if not active:
+            continue
+        mid = service_midnight(d)
+        for tix, sid, lo, hi in spans:
+            if sid in active and mid + lo <= now + 600 and mid + hi >= now - 180:
+                cands = set()
+                for r in db.q("SELECT stop_id FROM stop_times WHERE tix=? AND dep BETWEEN ? AND ?",
+                              (tix, now - 180 - mid, now + MB_TRACK_AHEAD - mid)):
+                    info = stops.get(str(r[0]))
+                    if info and watched((info["lat"], info["lon"])) and not _mb_known_empty(info["code"], now):
+                        cands.add(info["station_id"])
+                if cands:
+                    trips.append(cands)
+    by_station = {}
+    for i, c in enumerate(trips):
+        for sid in c:
+            by_station.setdefault(sid, set()).add(i)
+    uncovered, plan = set(range(len(trips))), []
+    while uncovered and len(plan) < (limit or MB_MAX_POLL):
+        station, covers = max(((sid, v & uncovered) for sid, v in by_station.items()), key=lambda x: (len(x[1]), x[0]))
+        if not covers:
+            break
+        plan.append((station, len(covers)))
+        uncovered -= covers
+    return plan
+
+
+def mb_tracker_loop():
+    """Background poller for Metro Bilbao station arrivals while a client is looking at a map area."""
+    log.info("metro bilbao tracker %s", "enabled" if metrobilbao.ENABLED else "disabled")
+    while True:
+        try:
+            if not (metrobilbao.ENABLED and MB_SLUG in AGENCIES and AGENCIES[MB_SLUG]["ready"] and MB_SLUG in DBS):
+                time.sleep(30)
+                continue
+            t0 = time.time()
+            plan = mb_plan(t0)
+            if not plan:
+                _mb_wake.wait(5)
+                _mb_wake.clear()
+                continue
+            _mb_wake.clear()
+            for station_id, _ in plan:
+                if not _lb_active_views(time.time()):
+                    break
+                mb_fetch(station_id, MB_TRACK_AGE, background=True)
+            mb_gc()
+            _mb_wake.wait(max(2.0, MB_CYCLE - (time.time() - t0)))
+        except Exception:
+            log.exception("metro bilbao tracker")
+            time.sleep(10)
 
 
 def mb_gc(now=None):
@@ -1978,7 +2077,7 @@ ADVANCE_MAX_OFF_M = 120    # a fix further than this from its route is off route
 # on average, the feed is rebuilt once a minute and each bus reports about every 90 s; Bizkaibus: 130-215 s, one
 # snapshot about every two minutes; Metro Bilbao 150 s, Alavabus 120 s, Tuvisa 95 s). ADVANCE_FIXES=<slug,slug>
 # changes the list and ADVANCE_FIXES=none turns the correction off.
-ADVANCE_OPERATORS = {s.strip() for s in os.environ.get("ADVANCE_FIXES", "bizkaibus,metro_bilbao,alavabus,tuvisa").split(",")} - {"", "none", "0"}
+ADVANCE_OPERATORS = {s.strip() for s in os.environ.get("ADVANCE_FIXES", "bizkaibus,alavabus,tuvisa").split(",")} - {"", "none", "0"}
 
 
 def _time_knots(rows, dists):
@@ -2293,6 +2392,8 @@ def _build_vehicles():
         try:
             if is_db(slug):
                 out.extend(_dbus_vehicles(slug, info, db, tus, now, vlist))
+            elif is_mb(slug):
+                out.extend(_estimated_vehicles(slug, info, db, mb_tus(slug), now))
             else:
                 for v in vlist:
                     if not v.get("lat") or not v.get("lon") or abs(v["lat"]) < 1:
@@ -2355,7 +2456,7 @@ def _build_vehicles():
                     out.extend(_estimated_vehicles(slug, info, db, tus, now))
             # no GPS and no live arrival data for this operator: draw where the timetable says its vehicles are
             mine = [o for o in out if o["agency"] == slug]
-            if not mine and not is_lb(slug) and not (is_db(slug) and dbus.ENABLED):
+            if not mine and not is_lb(slug) and not is_mb(slug) and not (is_db(slug) and dbus.ENABLED):
                 out.extend(_scheduled_vehicles(slug, info, db, now))
             elif mine and not vlist and not is_db(slug) and (info.get("quirks") or {}).get("zero_delay_untracked"):
                 # a feed that reports only the trips with a delay (SNCF, Txik Txak): the others have no live data,

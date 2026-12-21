@@ -350,6 +350,7 @@ def main():
     threading.Thread(target=core.lb_tracker_loop, daemon=True).start()
     threading.Thread(target=core.bz_tracker_loop, daemon=True).start()
     threading.Thread(target=core.db_tracker_loop, daemon=True).start()
+    threading.Thread(target=core.mb_tracker_loop, daemon=True).start()
     planner.start()
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     srv.daemon_threads = True

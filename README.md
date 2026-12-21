@@ -278,11 +278,11 @@ Settings (optional environment variables, e.g. under `environment:` in `docker-c
 `LURRALDEBUS_RATE` (requests/s, default 1.0) and `LURRALDEBUS_MAX_STOPS` (default 60) tune the limits. The Info tab shows the source status per
 operator.
 
-## Old GPS fixes (Bizkaibus, Metro Bilbao, ...)
+## Old GPS fixes (Bizkaibus, Alavabus, Tuvisa, ...)
 
 Some Open Data Euskadi vehicle feeds are written well after the GPS fixes are taken. Bizkaibus snapshots are 130-215 s
-old when the app gets them (not moved the median error is about 700 m, advanced 450 m); Metro Bilbao 150 s, Alavabus
-120 s, Tuvisa 95 s; Renfe, 11 s, is not moved. `core.advance_fix` moves each fix forward along the bus's route (the
+old when the app gets them (not moved the median error is about 700 m, advanced 450 m); Alavabus 120 s, Tuvisa
+95 s; Renfe, 11 s, is not moved. `core.advance_fix` moves each fix forward along the bus's route (the
 trip's shape) by the age of the fix, following the timetable: the point where the bus was seen becomes a scheduled
 time, that time is advanced by the age of the fix, and the schedule gives the position. The bus must be on its route
 (within 120 m) and between the stops around the one it is heading to; the move is limited to 240 s. Buses that do not
@@ -292,8 +292,9 @@ about how much; the time shown is still the fix's.
 This was measured on Dbus (339 pairs: median 409 m behind before, about 100 m after; later 906 pairs: median 91 m,
 90th percentile 286 m), but **Dbus no longer uses it**: its public feed is still old (100-215 s), and its own app API
 gives fresh GPS and stop arrivals instead (see below). Bizkaibus was measured; the other operators have not been
-measured yet. `ADVANCE_FIXES=bizkaibus,metro_bilbao,alavabus,tuvisa` changes the list and `ADVANCE_FIXES=none` turns
-it off.
+measured yet. Metro Bilbao no longer uses its old vehicle positions either: it now estimates train positions from
+its live station arrivals (see below). `ADVANCE_FIXES=bizkaibus,alavabus,tuvisa` changes the list and
+`ADVANCE_FIXES=none` turns it off.
 
 ### Dbus: live arrivals and GPS from the app API
 
@@ -324,10 +325,14 @@ Metro Bilbao stations has it), so no external mapping is needed. The answer's `p
 trains per platform: line (`L1`/`L2`), destination, minutes and the expected local time with seconds.
 
 `mugitu/live/metrobilbao.py` reads it (one cached request per station, ~0.5 s, token-bucket rate limited and
-circuit-broken). `core.py` matches each train to its scheduled trip (closest departure, destination tokens), stores
-it as a synthetic trip update and uses it for the station view, trip pages and planner; the Metro Bilbao GTFS-RT
-vehicle positions still drive the map. `METRO_BILBAO_LIVE=0` disables it, `METRO_BILBAO_RATE` sets requests per second
-(default 1.0) and `METRO_BILBAO_LANGUAGE` changes the `lang` parameter (default `eu`).
+circuit-broken). `core.py` matches each train to its scheduled trip (closest departure, destination tokens) and
+stores it as a synthetic trip update. The station view, trip pages and planner use these live times, and the map
+estimates vehicle positions by interpolating between the live station calls, like Lurraldebus (the GTFS-RT vehicle
+positions are no longer used for Metro Bilbao). While a client is looking at a map area with the metro, a small
+greedy stop-set tracker refreshes the stations needed to cover every active trip; it shares the rate limit with
+interactive station requests. `METRO_BILBAO_LIVE=0` disables it, `METRO_BILBAO_RATE` sets requests per second
+(default 1.0), `METRO_BILBAO_MAX_STOPS` (default 30) limits stations per tracker round and `METRO_BILBAO_LANGUAGE`
+changes the `lang` parameter (default `eu`).
 
 ### Bizkaibus: positions from the stop arrival service
 
