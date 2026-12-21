@@ -123,7 +123,7 @@ index (`data-index.json`) reports a newer timetable. Real-time `.pb` feeds are f
       paths.py           repository folders: data/, feeds/, static/
       gtfs/              timetable data: store.py (SQLite import/queries), sources.py (where each feed comes from),
                          staticfeeds.py (hand-typed feeds), region.py (territory outline)
-      live/              real-time providers: gtfsrt.py (protobuf reader), dbus.py, lurraldebus.py, bizkaibus.py, villavesa.py
+      live/              real-time providers: gtfsrt.py (protobuf reader), dbus.py, metrobilbao.py, lurraldebus.py, bizkaibus.py, villavesa.py
       planning/          directions: planner.py, walk.py (walking router client), places.py + places.json
     static/              the web app (HTML, JS, CSS, service worker, icons)
     feeds/               timetables typed by hand from PDFs (+ their shapes)
@@ -315,6 +315,19 @@ The official Android app (`https://dbus.eus/descargas/dbus-22.apk`) uses a fast 
   reserved share), cached, and circuit-broken with back-off. `DBUS_LIVE=0` disables everything, `DBUS_RATE` changes
   the requests per second, `DBUS_MAX_STOPS` (default 40) limits the fallback stop poller, `DBUS_LANGUAGE` changes
   the `idioma` parameter (default `eu`).
+
+### Metro Bilbao: live arrivals from the website API
+
+The Metro Bilbao website calls `https://api.metrobilbao.eus/api/stations/<code>?lang=eu` for a station (for example
+`URD` for Urduliz). The three-letter code is already the GTFS `stops.code` of the platform stop (every one of the 42
+Metro Bilbao stations has it), so no external mapping is needed. The answer's `platforms.Platforms` lists the next
+trains per platform: line (`L1`/`L2`), destination, minutes and the expected local time with seconds.
+
+`mugitu/live/metrobilbao.py` reads it (one cached request per station, ~0.5 s, token-bucket rate limited and
+circuit-broken). `core.py` matches each train to its scheduled trip (closest departure, destination tokens), stores
+it as a synthetic trip update and uses it for the station view, trip pages and planner; the Metro Bilbao GTFS-RT
+vehicle positions still drive the map. `METRO_BILBAO_LIVE=0` disables it, `METRO_BILBAO_RATE` sets requests per second
+(default 1.0) and `METRO_BILBAO_LANGUAGE` changes the `lang` parameter (default `eu`).
 
 ### Bizkaibus: positions from the stop arrival service
 

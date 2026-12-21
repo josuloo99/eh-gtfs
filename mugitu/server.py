@@ -87,7 +87,8 @@ def api(path, q):
             core.departures(slug, sid, kind, int(_f(q, "limit", 15)), line=line)
         trips_stat = core.feed_stats(slug, "trips") if info["rt"].get("trips") else {"status": "none"}
         rt_status = core.lb_status(res or []) if core.is_lb(slug) else \
-            core.db_status(res or []) if core.is_db(slug) else trips_stat["status"]
+            core.db_status(res or []) if core.is_db(slug) else \
+            core.mb_status(res or []) if core.is_mb(slug) else trips_stat["status"]
         extra = {"lines": core.station_lines(peers, sid)} if _s(q, "lines") == "1" else {}
         if whole_day:
             extra["whole_day"] = True

@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date as date_cls, datetime, timedelta
 
 from .gtfs import region, sources, staticfeeds, store
-from .live import bizkaibus, dbus, gtfsrt, lurraldebus, villavesa
+from .live import bizkaibus, dbus, gtfsrt, lurraldebus, metrobilbao, villavesa
 from .gtfs.store import TZ, AgencyDB, candidate_days, haversine, norm, service_midnight
 
 log = logging.getLogger("moveuskadi")
@@ -434,6 +434,13 @@ def tu_index(slug):
     if is_db(slug):
         return db_tus(slug)
     base = _feed_tu_index(slug)
+    if is_mb(slug):
+        live = mb_tus(slug)
+        if not live:
+            return base
+        merged = dict(base)
+        merged.update(live)          # the station API is the more complete source for Metro Bilbao
+        return merged
     if not is_lb(slug):
         return base
     live = lb_tus(slug)
@@ -1329,6 +1336,199 @@ def db_tracker_loop():
             time.sleep(10)
 
 
+# --------------------------------------------------------------------------- Metro Bilbao live arrivals
+#
+# Metro Bilbao's website API gives the next trains at each station (line, destination, minutes and expected local
+# time with seconds), addressed by the three-letter station code already stored in the GTFS stops. Predictions have
+# no vehicle id, so they are matched to scheduled trips by time and destination and stored as synthetic updates,
+# like Dbus/Lurraldebus. Only the station's stop-arrival service is used here; map positions keep using the existing
+# GTFS-RT vehicle feed.
+
+MB_SLUG = "metro_bilbao"
+MB_OBS_TTL = 240
+MB_USER_AGE = 30
+MB_EARLY, MB_LATE = 25 * 60, 60 * 60
+MB_MAX_COST = 30
+
+MB = metrobilbao.client
+_mb_obs = {}          # (slug, trip_id, date) -> {"stus": {seq: obs}, "ts": float}
+_mb_lock = threading.Lock()
+_mb_ver = [0]
+_mb_tus_cache = {}
+_mb_station_cache = {}
+
+
+def is_mb(slug):
+    return slug == MB_SLUG
+
+
+def _mb_station_info(station_id):
+    """(platform stop_id, API station code) for a Metro Bilbao station, or None."""
+    if MB_SLUG not in DBS or not AGENCIES.get(MB_SLUG, {}).get("ready"):
+        return None
+    db = DBS[MB_SLUG]
+    key = (MB_SLUG, db.version, str(station_id))
+    if key not in _mb_station_cache:
+        if len(_mb_station_cache) > 1000:
+            _mb_station_cache.clear()
+        r = db.q("SELECT s.stop_id, s.code FROM stop_station ss JOIN stops s ON s.stop_id=ss.stop_id "
+                 "WHERE ss.station_id=? AND s.code<>'' LIMIT 1", (station_id,))
+        if not r:
+            r = db.q("SELECT stop_id, code FROM stops WHERE parent=? AND code<>'' LIMIT 1", (station_id,))
+        _mb_station_cache[key] = (str(r[0][0]), str(r[0][1]).strip().upper()) if r else None
+    return _mb_station_cache[key]
+
+
+def _mb_candidates(stop_id, exp):
+    """Scheduled calls of any Metro Bilbao line at stop_id whose departure is plausible for predicted time exp."""
+    db = DBS[MB_SLUG]
+    out = []
+    for d in candidate_days(exp):
+        active = db.active_services(d)
+        if not active:
+            continue
+        mid = service_midnight(d)
+        for r in db.q("SELECT st.tix, st.seq, st.dep, t.trip_id, t.service_id, t.route_id, t.direction, t.headsign "
+                      "FROM stop_times st JOIN trips t ON t.tix=st.tix WHERE st.stop_id=? AND st.dep BETWEEN ? AND ?",
+                      (stop_id, exp - mid - MB_LATE, exp - mid + MB_EARLY)):
+            if r["service_id"] in active:
+                out.append({"slug": MB_SLUG, "tix": r["tix"], "seq": r["seq"], "trip_id": r["trip_id"],
+                            "route_id": r["route_id"], "direction": r["direction"], "headsign": r["headsign"],
+                            "date": d.strftime("%Y%m%d"), "sched": mid + r["dep"]})
+    return out
+
+
+def mb_match(stop_id, arrivals, fetched, prev=None, known=None):
+    """Assign Metro Bilbao station predictions to scheduled trips (closest departure, destination tokens)."""
+    prev, known = prev or {}, known or {}
+    used, out = set(), []
+    for a in sorted(arrivals, key=lambda x: x.get("time") or fetched):
+        exp = a.get("time") or fetched + a.get("minutes", 0) * 60
+        cands = [c for c in _mb_candidates(stop_id, exp)
+                 if (c["slug"], c["trip_id"], c["date"]) not in used]
+        for c in cands:
+            delay = (exp - c["sched"]) / 60.0
+            c["base"] = delay if delay >= 0 else -2 * delay
+        cands = [c for c in cands if c["base"] <= MB_MAX_COST]
+        if not cands:
+            continue
+        want = _tokens(a.get("headsign") or "")
+        for c in cands:
+            ref = _tokens(c.get("headsign") or "")
+            c["dest"] = len(want & ref) if want else 0
+        any_dest = any(c["dest"] for c in cands)
+
+        def cost(c):
+            v = c["base"]
+            if any_dest and not c["dest"]:
+                v += 6
+            p = prev.get((c["slug"], c["trip_id"], c["date"], c["seq"]))
+            if p is not None and abs(p - exp) <= 240:
+                v -= 6
+            k = known.get((c["slug"], c["trip_id"], c["date"]))
+            if k is not None and abs((exp - c["sched"]) - k) <= 300:
+                v -= 12
+            return v
+        best = min(cands, key=cost)
+        used.add((best["slug"], best["trip_id"], best["date"]))
+        out.append((a, dict(best, exp=exp)))
+    return out
+
+
+def mb_ingest(res):
+    """Store a Metro Bilbao station result as observations. Returns the number of matched arrivals."""
+    if not res or res["status"] != "ok":
+        return 0
+    stop_id, ts = str(res["stop_id"]), res["fetched"]
+    with _mb_lock:
+        prev, known = {}, {}
+        for k, rec in _mb_obs.items():
+            for seq, ob in rec["stus"].items():
+                if ob["stop_id"] == stop_id:
+                    prev[(k[0], k[1], k[2], seq)] = ob["E"]
+                elif ts - ob["ts"] <= MB_OBS_TTL:
+                    known[k] = ob["delay"]
+    matches = mb_match(stop_id, res["arrivals"], ts, prev, known)
+    with _mb_lock:
+        for rec in _mb_obs.values():
+            for seq, ob in list(rec["stus"].items()):
+                if ob["stop_id"] == stop_id and ob["ts"] < ts and ob["E"] > ts - 30:
+                    del rec["stus"][seq]
+        for a, c in matches:
+            rec = _mb_obs.setdefault((c["slug"], c["trip_id"], c["date"]), {"stus": {}, "ts": 0})
+            rec["stus"][c["seq"]] = {"stop_id": stop_id, "E": int(c["exp"]), "ts": ts,
+                                     "delay": int(c["exp"] - c["sched"])}
+            rec["ts"] = max(rec["ts"], ts)
+        _mb_ver[0] += 1
+    return len(matches)
+
+
+def mb_fetch(station_id, max_age=MB_USER_AGE):
+    """Cached live result for a Metro Bilbao station (ingesting it once). Returns (result, freshly_ingested)."""
+    info = _mb_station_info(station_id)
+    if not info or not metrobilbao.ENABLED:
+        return None, False
+    stop_id, code = info
+    res = MB.get(code, max_age=max_age)
+    if res and not res.get("stale") and not res.get("_mb_ing"):
+        res["_mb_ing"] = True
+        res["stop_id"] = stop_id
+        return res, mb_ingest(res) > 0
+    return res, False
+
+
+def mb_refresh_station(station_id):
+    return mb_fetch(station_id)[1]
+
+
+def mb_gc(now=None):
+    now = now or time.time()
+    with _mb_lock:
+        for k, rec in list(_mb_obs.items()):
+            for seq, ob in list(rec["stus"].items()):
+                if now - ob["ts"] > MB_OBS_TTL * 2:
+                    del rec["stus"][seq]
+            if not rec["stus"]:
+                del _mb_obs[k]
+        _mb_ver[0] += 1
+
+
+def mb_tus(slug=MB_SLUG):
+    """trip_id -> [trip update] built from fresh Metro Bilbao station observations."""
+    if slug != MB_SLUG:
+        return {}
+    now = time.time()
+    with _mb_lock:
+        hit = _mb_tus_cache.get(slug)
+        if hit and hit[0] == _mb_ver[0] and now - hit[1] < 5:
+            return hit[2]
+        out = {}
+        for (s, tid, date), rec in _mb_obs.items():
+            if s != slug:
+                continue
+            stus = [{"seq": seq, "stop_id": ob["stop_id"], "arr": {"time": ob["E"]}, "dep": {"time": ob["E"]},
+                     "flags": []} for seq, ob in sorted(rec["stus"].items()) if now - ob["ts"] <= MB_OBS_TTL]
+            if stus:
+                out.setdefault(tid, []).append({"trip": {"trip_id": tid, "start_date": date}, "stus": stus,
+                                                "timestamp": int(rec["ts"]), "mb": True, "occupancy": None})
+        _mb_tus_cache[slug] = (_mb_ver[0], now, out)
+        return out
+
+
+def mb_status(items):
+    if any(i.get("rt") for i in items):
+        return "live"
+    return "error" if MB.stats()["state"] == "paused" else "lb_none"
+
+
+def mb_agency_status():
+    st = MB.stats()
+    with _mb_lock:
+        n = len({(k[1], k[2]) for k in _mb_obs})
+    state = {"live": "live", "paused": "error", "idle": "idle", "off": "none"}[st["state"]]
+    return {"status": state, "n": n if state == "live" else 0}
+
+
 # --------------------------------------------------------------------------- departures
 
 def lb_peers(slug, station_id):
@@ -1486,11 +1686,15 @@ def departures(slug, station_id, kind="dep", limit=15, now=None, line=None):
     Lurraldebus also includes the services of every Lurraldebus operator calling at the same stop."""
     peers = lb_peers(slug, station_id)
     res = _departures_merged(peers, station_id, kind, limit, now, line)
-    if res and (is_lb(slug) or is_db(slug)) and not now:
+    if res and (is_lb(slug) or is_db(slug) or is_mb(slug)) and not now:
         t = time.time()
         if res[0]["expected"] - t < 75 * 60:
-            changed = lb_refresh_station(DBS[slug].station_stops(station_id)) if is_lb(slug) else \
-                db_refresh_station(DBS[slug].station_stops(station_id))
+            if is_lb(slug):
+                changed = lb_refresh_station(DBS[slug].station_stops(station_id))
+            elif is_db(slug):
+                changed = db_refresh_station(DBS[slug].station_stops(station_id))
+            else:
+                changed = mb_refresh_station(station_id)
             if changed:
                 res = _departures_merged(peers, station_id, kind, limit, now, line)
     return res
@@ -1569,14 +1773,14 @@ def _departures(slug, station_id, kind="dep", limit=15, now=None, route_ids=None
                             src = e["src"]
                             skipped = e.get("skipped", False)
                             break
-                    if tu.get("lb") or tu.get("db"):
+                    if tu.get("lb") or tu.get("db") or tu.get("mb"):
                         occ = tu.get("occupancy")
                         flags = next((s.get("flags") or [] for s in tu["stus"] if s.get("seq") == r["seq"]), [])
                 if exp < now - 45:
                     continue
                 # a zero-delay update for a trip that is far away is just the timetable echoed back
                 # (not for Lurraldebus: there an on-time prediction is real data)
-                if src != "sched" and exp - now > 1200 and abs(exp - sched) < 60 and not (tu and (tu.get("lb") or tu.get("db"))):
+                if src != "sched" and exp - now > 1200 and abs(exp - sched) < 60 and not (tu and (tu.get("lb") or tu.get("db") or tu.get("mb"))):
                     src = "sched"
                 li = line_info(db, r["route_id"])
                 hs = r["headsign"] or lb_headsign(slug, r["tix"]) or li["long"]
@@ -2574,6 +2778,8 @@ def agencies_summary():
             rt["arrivals"] = bz_agency_status()
         elif is_db(slug) and dbus.ENABLED:
             rt["arrivals"] = db_agency_status()
+        elif is_mb(slug) and metrobilbao.ENABLED:
+            rt["arrivals"] = mb_agency_status()
         modes = []
         if info["ready"]:
             try:
