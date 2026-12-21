@@ -253,6 +253,8 @@ the next bus of every line with minutes left and the occupancy reported by the v
   the delay carried to the other stops, and buses appear on the map as estimated (dashed) vehicles, like Euskotren.
 - The page has no trip id, so the match is an inference. On lines with a long headway a very late bus can be
   attributed to the wrong trip (its position stays right, its "late/early" label may not).
+- Predictions are in whole minutes and can disagree slightly between stops; positions are clamped along the
+  timetable so a bus is never drawn past a stop whose announced arrival is still in the future.
 - Occupancy is the number of passengers on board, as published by the site.
 - Destinations use the site's wording (learned per line and direction), not the lowercase GTFS route name.
 - "Drop-off only" / "Pick-up only" stops are flagged.

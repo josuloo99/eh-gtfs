@@ -1423,9 +1423,22 @@ def _interp(eff, now, dists=None, geom=None):
     """Estimate a position from effective times.
 
     Follows the shape when stops could be snapped to it, otherwise a straight line.
+    Real-time stop times can be inconsistent (e.g. minute-rounded arrivals at different stops, or an old
+    observation still around): a later stop must never be reached before an earlier one. Clamp them forward
+    so a stop whose expected arrival is still in the future is never crossed.
     Returns (lat, lon, next_stop_name, status, bearing, on_track) or None.
     """
-    pts = [(e, (dists[i] if dists else None)) for i, e in enumerate(eff) if e["lat"] and e["lon"]]
+    pts = []
+    prev_end = None
+    for i, e in enumerate(eff):
+        if not e["lat"] or not e["lon"]:
+            continue
+        arr, dep = e["arr"], max(e["dep"], e["arr"])
+        if prev_end is not None:
+            arr = max(arr, prev_end)
+            dep = max(dep, arr)
+        prev_end = dep
+        pts.append((dict(e, arr=arr, dep=dep), (dists[i] if dists else None)))
     if len(pts) < 2:
         return None
     if now < pts[0][0]["dep"] or now > pts[-1][0]["arr"]:
