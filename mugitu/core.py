@@ -1065,6 +1065,7 @@ DB_VEH_MAX = 180                      # a fresh vehicle GPS observation is used 
 DB_CYCLE = 15                         # shortest tracker cycle (s)
 DB_IDLE_AFTER = 120                   # a client polling vehicles counts as watching for this long (s)
 DB_MAX_STOPS = int(os.environ.get("DBUS_MAX_STOPS", "40"))
+DB_PROBE_BATCH = int(os.environ.get("DBUS_PROBE_BATCH", "40"))
 
 DB = dbus.client
 _db_obs = {}          # (slug, trip_id, date) -> {"stus": {seq: obs}, "ts": float}
@@ -1073,6 +1074,11 @@ _db_ver = [0]         # bumped whenever observations change
 _db_tus_cache = {}    # slug -> (version, built_at, {trip_id: [tu]})
 _db_last_seen = [0.0]
 _db_wake = threading.Event()
+_db_known = {}        # vehicle_id -> last time datosVehiculo said it is in service
+_db_probe_cursor = [0]
+_db_patterns_cache = {}
+_db_spanmap_cache = {}
+_db_itin_cache = {}
 
 
 def is_db(slug):
@@ -1299,6 +1305,106 @@ def db_plan(now=None, limit=None, views=None):
     return plan
 
 
+def _db_patterns(db):
+    """Map GTFS stop_id sequence -> [(tix, trip_id, route_id, headsign, service_id)]."""
+    key = (DBUS_SLUG, db.version)
+    if key not in _db_patterns_cache:
+        if len(_db_patterns_cache) > 4:
+            _db_patterns_cache.clear()
+        tmap = {}
+        for r in db.q("SELECT tix, trip_id, route_id, headsign, service_id FROM trips"):
+            tmap[r["tix"]] = (r["tix"], r["trip_id"], r["route_id"], r["headsign"], r["service_id"])
+        out = {}
+        for r in db.q("SELECT tix, GROUP_CONCAT(stop_id, ',') seq FROM "
+                      "(SELECT tix, stop_id FROM stop_times ORDER BY tix, seq) GROUP BY tix"):
+            t = tmap.get(r["tix"])
+            if t and r["seq"]:
+                out.setdefault(tuple(r["seq"].split(",")), []).append(t)
+        _db_patterns_cache[key] = out
+    return _db_patterns_cache[key]
+
+
+def _db_spanmap(db):
+    key = (DBUS_SLUG, db.version)
+    if key not in _db_spanmap_cache:
+        if len(_db_spanmap_cache) > 4:
+            _db_spanmap_cache.clear()
+        _db_spanmap_cache[key] = {r[0]: (r[2], r[3]) for r in _lb_trip_spans(DBUS_SLUG)}
+    return _db_spanmap_cache[key]
+
+
+def _db_itinerary_info(itinerary_id, fetch=False):
+    """Info about an app itinerary: ordered GTFS stop codes, internal-id map and GTFS trip pattern."""
+    if not itinerary_id or DBUS_SLUG not in DBS or not AGENCIES.get(DBUS_SLUG, {}).get("ready"):
+        return None
+    db = DBS[DBUS_SLUG]
+    key = (DBUS_SLUG, db.version, str(itinerary_id))
+    if key in _db_itin_cache:
+        return _db_itin_cache[key]
+    res = DB.peek_itinerary(itinerary_id)
+    if res is None and fetch:
+        res = DB.get_itinerary(itinerary_id, background=True, wait=5.0)
+    if not res or res.get("status") != "ok":
+        return None
+    stops = [(str(x["id"]), str(x["cod"])) for x in res.get("stops") or []]
+    if len(stops) < 2:
+        return None
+    seq = tuple(cod for _, cod in stops)
+    patterns = _db_patterns(db)
+    trips = patterns.get(seq) or []
+    if not trips:
+        # tolerate a small stop-sequence difference: find the pattern with the most common stops
+        seq_set = set(seq)
+        best = None
+        for pseq, pts in patterns.items():
+            common = len(seq_set & set(pseq))
+            score = (common, -abs(len(pseq) - len(seq)))
+            if best is None or score > best[0]:
+                best = (score, pts)
+        if best and best[0][0] >= max(2, len(seq) // 2):
+            trips = best[1]
+    route_id = trips[0][2] if trips else None
+    headsign = trips[0][3] if trips else ""
+    info = {"stops": stops, "seq": seq, "ids": {sid: cod for sid, cod in stops},
+            "index": {cod: i for i, (_, cod) in enumerate(stops)}, "trips": trips,
+            "route_id": route_id, "headsign": headsign}
+    _db_itin_cache[key] = info
+    if len(_db_itin_cache) > 2000:
+        _db_itin_cache.clear()
+    return info
+
+
+def _db_trip_from_itinerary(db, info, data, now):
+    """Closest active schedule trip of an app itinerary for a vehicle at data['stop']."""
+    if not info or not info["trips"]:
+        return None
+    stop_cod = info["ids"].get(str(data.get("stop") or ""))
+    stop_i = info["index"].get(stop_cod) if stop_cod else None
+    spans = _db_spanmap(db)
+    best = None
+    for d in candidate_days(now):
+        active = db.active_services(d)
+        if not active:
+            continue
+        mid = service_midnight(d)
+        rel = now - mid
+        for tix, tid, route_id, headsign, service_id in info["trips"]:
+            if service_id not in active:
+                continue
+            bounds = spans.get(tix)
+            if not bounds or not (bounds[0] - 300 <= rel <= bounds[1] + 300):
+                continue
+            when = bounds[0]
+            if stop_i is not None:
+                r = db.q("SELECT arr, dep FROM stop_times WHERE tix=? AND seq=?", (tix, stop_i + 1))
+                if r:
+                    when = r[0]["dep"] if r[0]["dep"] is not None else r[0]["arr"]
+            diff = abs(rel - when)
+            if best is None or diff < best[0]:
+                best = (diff, d, tid, route_id, headsign)
+    return best
+
+
 def db_tracker_loop():
     """Background poller for Dbus: fresh GPS via datosVehiculo, stop-arrival fallback via tiemposParada."""
     log.info("dbus tracker %s", "enabled" if dbus.ENABLED else "disabled")
@@ -1313,19 +1419,54 @@ def db_tracker_loop():
                 continue
             _db_wake.clear()
             t0 = time.time()
-            # The public vehicle feed is only an index of active vehicle ids and their scheduled trip.
+            # The public vehicle feed is an index of active vehicle ids and their scheduled trips when it has
+            # data; at night it can be empty even though buses run, so the official fleet list is probed too.
             refresh([DBUS_SLUG], ["vehicles"])
             vf = feed_for(DBUS_SLUG, "vehicles")
             roster = []
-            if vf and vf.data:
-                for v in region_items(DBUS_SLUG, "vehicles", vf.data.get("vehicles") or []):
-                    vid = str(v.get("id") or (v.get("vehicle") or {}).get("id") or "")
-                    if vid and vid not in roster:
-                        roster.append(vid)
-            for vid in roster:
+            if vf and vf.data and not vf.error:
+                fts = vf.data.get("timestamp") or 0
+                if fts and time.time() - fts <= RT_MAX_AGE:
+                    for v in region_items(DBUS_SLUG, "vehicles", vf.data.get("vehicles") or []):
+                        vid = str(v.get("id") or (v.get("vehicle") or {}).get("id") or "")
+                        if vid and vid not in roster:
+                            roster.append(vid)
+            candidates = list(roster)
+            for vid in sorted(_db_known, key=lambda k: -_db_known[k]):
+                if vid not in roster:
+                    candidates.append(vid)
+            for vid in candidates:
                 if not _db_active(time.time()):
                     break
-                DB.get_vehicle(vid, max_age=dbus.TTL_VEH, background=True, wait=5.0)
+                res = DB.get_vehicle(vid, max_age=dbus.TTL_VEH, background=True, wait=5.0)
+                if res and not res.get("stale"):
+                    if res.get("status") == "ok":
+                        _db_known[vid] = time.time()
+                    elif res.get("status") == "empty":
+                        _db_known.pop(vid, None)
+            # No public roster (e.g. at night): discover active vehicle ids from the official fleet list gradually.
+            if not roster:
+                fleet = dbus.fleet_ids()
+                if fleet:
+                    start = _db_probe_cursor[0] % len(fleet)
+                    done = 0
+                    for off in range(len(fleet)):
+                        if done >= DB_PROBE_BATCH or not _db_active(time.time()):
+                            break
+                        idx = (start + off) % len(fleet)
+                        vid = str(fleet[idx])
+                        if vid in _db_known:
+                            continue
+                        res = DB.get_vehicle(vid, max_age=dbus.TTL_VEH, background=True, wait=5.0)
+                        done += 1
+                        if res and not res.get("stale") and res.get("status") == "ok":
+                            _db_known[vid] = time.time()
+                    _db_probe_cursor[0] = (idx + 1) % len(fleet)
+            # Prepare itinerary definitions of active vehicles for the GPS trip association when feed is empty.
+            for _vid, res in DB.active_vehicles(DB_VEH_MAX, time.time()):
+                itin = (res.get("data") or {}).get("itinerary")
+                if itin and _db_active(time.time()):
+                    _db_itinerary_info(itin, fetch=True)
             for stop_id, _ in db_plan(time.time()):
                 if not _db_active(time.time()):
                     break
@@ -2509,48 +2650,90 @@ def _dbus_vehicles(slug, info, db, tus, now, vlist):
     """Dbus map vehicles: GPS positions from datosVehiculo, with stop-arrival interpolation as fallback.
 
     The public vehicle list is used only to know which vehicle ids are in service and which scheduled trip
-    each one runs; its lat/lon/timestamp are ignored (no old-fix advance_fix calculation for Dbus)."""
+    each one runs; its lat/lon/timestamp are ignored (no old-fix advance_fix calculation for Dbus). When the
+    public list is empty (it is at night), active ids found from the fleet list are tied to their route/trip
+    through the app's itinerary definition instead."""
     out, gps_trips = [], set()
+    feed_by_id = {}
     for v in vlist:
         raw_id = str(v.get("id") or (v.get("vehicle") or {}).get("id") or "")
-        if not raw_id:
-            continue
-        tinfo = v.get("trip") or {}
-        tid = tinfo.get("trip_id")
-        trip = _trip(db, slug, tid) if tid else None
-        if not trip:
-            continue
-        obs = DB.peek_vehicle(raw_id)
-        if not obs or obs.get("status") != "ok" or now - obs["fetched"] > DB_VEH_MAX:
-            continue
+        if raw_id:
+            feed_by_id[raw_id] = v
+    active = sorted(DB.active_vehicles(DB_VEH_MAX, now), key=lambda x: x[0])
+    for raw_id, obs in active:
         data = obs.get("data") or {}
         lat, lon = data.get("lat"), data.get("lon")
         if lat is None or lon is None:
             continue
-        rows = db.trip_stop_times(trip["tix"])
-        d = resolve_service_date(db, trip, rows, now, tinfo.get("start_date"))
-        route_id = tinfo.get("route_id") or trip["route_id"]
+        trip = None
+        tid = None
+        tinfo = {}
+        d = None
+        feed_v = feed_by_id.get(raw_id)
+        if feed_v:
+            tinfo = feed_v.get("trip") or {}
+            tid = tinfo.get("trip_id")
+            trip = _trip(db, slug, tid) if tid else None
+            if trip:
+                rows = db.trip_stop_times(trip["tix"])
+                d = resolve_service_date(db, trip, rows, now, tinfo.get("start_date"))
+                if rows:
+                    mid = service_midnight(d)
+                    if not (mid + rows[0]["dep"] - 600 <= now <= mid + rows[-1]["arr"] + 600):
+                        trip, tid, tinfo, d = None, None, {}, None
+        route_id = None
+        headsign = None
+        if trip is None:
+            info_it = _db_itinerary_info(data.get("itinerary"), fetch=False)
+            match = _db_trip_from_itinerary(db, info_it, data, now) if info_it else None
+            if match:
+                _diff, d, tid, route_id, _hs = match
+                trip = _trip(db, slug, tid)
+                if not trip:
+                    continue
+                tinfo = {"trip_id": tid, "route_id": route_id, "start_date": d.strftime("%Y%m%d")}
+                rows = db.trip_stop_times(trip["tix"])
+                headsign = trip["headsign"]
+            elif info_it and info_it.get("route_id"):
+                # a live vehicle whose trip is not in the published timetable (e.g. a night service variant):
+                # keep its GPS position on the route the app reports, without a scheduled trip id
+                route_id = info_it["route_id"]
+                headsign = info_it.get("headsign") or ""
+                d = datetime.fromtimestamp(now, TZ).date()
+                tid = None
+                rows = []
+            else:
+                continue
+        else:
+            rows = db.trip_stop_times(trip["tix"])
+        route_id = route_id or tinfo.get("route_id") or trip["route_id"]
         li = line_info(db, route_id)
         delay = None
-        tu = pick_tu(tus.get(tid), d) if tus else None
-        if tu:
+        tu = pick_tu(tus.get(tid), d) if tus and tid else None
+        if tu and rows:
             eff, canc = effective_times(slug, rows, d, tu)
             nxt = next((e for e in eff if e["src"] == "rt" and e["dep"] >= now - 120), None) \
                 or next((e for e in eff if e["src"] == "rt"), None)
             if nxt:
                 delay = nxt["dep"] - nxt["sched_dep"]
-        stop_name, status = _db_nearest_stop(db, trip, rows, lat, lon)
+        if trip and rows:
+            stop_name, status = _db_nearest_stop(db, trip, rows, lat, lon)
+            bearing = _shape_heading(db, trip, lat, lon)
+        else:
+            stop_name, status, bearing = None, 2, None
         out.append({
             "id": "%s:%s" % (slug, raw_id), "agency": slug, "agency_name": info["name"],
             "label": raw_id, "lat": round(lat, 6), "lon": round(lon, 6),
-            "bearing": _shape_heading(db, trip, lat, lon), "advanced": None, "obs_age": None,
+            "bearing": bearing, "advanced": None, "obs_age": None,
             "speed": None, "route_id": route_id, "line": li["line"], "color": li["color"],
             "text_color": li["text_color"], "mode": li["mode"],
-            "headsign": trip["headsign"] or li["long"], "trip_id": tid, "date": d.strftime("%Y%m%d"),
+            "headsign": headsign or (trip["headsign"] if trip else "") or li["long"],
+            "trip_id": tid, "date": d.strftime("%Y%m%d"),
             "stop": stop_name, "status": status, "ts": int(obs["fetched"]), "delay": delay,
             "est": False, "sched": False, "kind": "gps",
         })
-        gps_trips.add(tid)
+        if tid:
+            gps_trips.add(tid)
     # trips without a fresh GPS fix: interpolate from the live stop arrivals instead
     if tus:
         out.extend(_estimated_vehicles(slug, info, db, tus, now, skip=gps_trips))

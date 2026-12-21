@@ -18,6 +18,7 @@ failures pause the client with exponential back-off (circuit breaker).
 Environment: DBUS_LIVE=0 switches it off; DBUS_RATE sets requests per second (default 2.0).
 """
 import gzip
+import html
 import json
 import logging
 import os
@@ -33,6 +34,7 @@ from .lurraldebus import _Bucket
 log = logging.getLogger("moveuskadi")
 
 BASE = os.environ.get("DBUS_API", "http://app.dbus.eus/SSIIMovilWSv2/ws/cons/")
+FLEET_URL = os.environ.get("DBUS_FLEET_URL", "https://dbus.eus/konpainia/autobusen-flota/")
 UA = "mugitu/1.0 (personal use; low-rate, cached)"
 ENABLED = os.environ.get("DBUS_LIVE", "1") != "0"
 
@@ -52,12 +54,29 @@ TIMEOUT = 10
 TTL_STOP = 30                # a stop arrival answer is reused for this long (s)
 TTL_EMPTY = 120              # a stop/vehicle with no information is not asked again for this long
 TTL_VEH = 20                 # a vehicle position is reused for this long (s)
+TTL_ITIN = 6 * 3600          # an itinerary definition hardly ever changes (s)
+TTL_ITIN_EMPTY = 1800
+FLEET_TTL = 6 * 3600         # fleet list refresh period (s)
 STALE_MAX = 300              # while the service fails, answers up to this old are still served
 MAX_BYTES = 1 << 20
 _ID_RE = re.compile(r"^\d{1,8}$")
 _LANG = os.environ.get("DBUS_LANGUAGE", "eu")
 
 _EMPTY_STATES = {"NO DESC", "NO DATOS", "SIN SERVICIO", "SIN_SERVICIO", "NO ITINERARIOS"}
+
+# The fleet page lists the numbers of the buses; used only to discover active vehicle ids when the public vehicle
+# feed is empty (at night the Open Data feed publishes no vehicles even when some buses are running).
+FLEET_FALLBACK = (
+    410, 411, 412, 413, 414, 415, 416, 420, 421, 422, 423, 424, 425, 426, 427, 428, 430, 431, 432, 433, 434, 435,
+    436, 437, 441, 442, 443, 444, 481, 482, 483, 484, 485, 486, 487, 489, 564, 566, 567, 568, 569, 570, 580, 581,
+    582, 583, 584, 585, 729, 730, 731, 732, 733, 734, 737, 738, 739, 740, 741, 742, 743, 745, 746, 747, 750, 751,
+    752, 780, 785, 786, 787, 788, 789, 790, 791, 792, 793, 794, 795, 796, 797, 798, 799, 800, 801, 802, 803, 804,
+    805, 806, 807, 808, 809, 810, 811, 812, 813, 814, 815, 816, 817, 820, 821, 822, 823, 824, 825, 826, 827, 828,
+    829, 830, 831, 845, 846, 847, 848, 849, 850, 851, 852, 853, 854, 855, 856, 857, 858, 859, 860, 861, 862, 864,
+    865, 866, 867, 868, 869, 870, 871, 872, 873, 874, 875, 876, 877, 878, 879, 880, 881, 882,
+)
+_fleet = {"t": 0.0, "ids": list(FLEET_FALLBACK)}
+_fleet_lock = threading.Lock()
 
 
 def valid_id(value):
@@ -100,6 +119,59 @@ def parse_stop(obj):
     return "unparsed", []
 
 
+def parse_fleet(page):
+    """Bus numbers listed on the Dbus fleet page (the "Autobus zenbakiak:" lines)."""
+    ids = set()
+    for m in re.finditer(r"Autobus[^<]{0,40}zenbakiak?\s*:([^<]*)", page, re.I):
+        for x in re.findall(r"\b\d{3,4}\b", html.unescape(m.group(1))):
+            ids.add(int(x))
+    return sorted(ids)
+
+
+def fleet_ids():
+    """Known Dbus bus numbers, refreshed from the official fleet page every few hours."""
+    now = time.time()
+    with _fleet_lock:
+        if _fleet["ids"] and now - _fleet["t"] < FLEET_TTL:
+            return list(_fleet["ids"])
+    ids = []
+    try:
+        req = urllib.request.Request(FLEET_URL, headers={
+            "User-Agent": UA, "Accept": "text/html", "Accept-Encoding": "gzip"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw = r.read(MAX_BYTES)
+            if r.headers.get("Content-Encoding") == "gzip":
+                raw = gzip.decompress(raw)
+        ids = parse_fleet(raw.decode("utf-8", "replace"))
+    except Exception as e:
+        log.warning("dbus fleet page failed: %s", e)
+    with _fleet_lock:
+        if ids:
+            _fleet["ids"], _fleet["t"] = ids, now
+        elif not _fleet["ids"]:
+            _fleet["ids"], _fleet["t"] = list(FLEET_FALLBACK), now
+        return list(_fleet["ids"])
+
+
+def parse_itinerary(obj):
+    """Parse a `paradasItinerario` JSON object -> (status, [{"id", "cod"}, ...])."""
+    if not isinstance(obj, dict) or "estado" not in obj:
+        return "unparsed", []
+    state = str(obj.get("estado") or "").strip()
+    if state == "DATOS":
+        out = []
+        for x in obj.get("lista") or []:
+            if not isinstance(x, dict):
+                continue
+            sid, cod = str(x.get("id") or "").strip(), str(x.get("cod") or "").strip()
+            if sid and cod:
+                out.append({"id": sid, "cod": cod})
+        return ("ok" if out else "empty"), out
+    if state in _EMPTY_STATES:
+        return "empty", []
+    return "unparsed", []
+
+
 def parse_vehicle(obj):
     """Parse a `datosVehiculo` JSON object -> (status, data).
 
@@ -130,6 +202,7 @@ class Client:
         self.slots = threading.BoundedSemaphore(MAX_PARALLEL)
         self.cache = {}                    # stop_id -> result dict
         self.vcache = {}                   # vehicle_id -> result dict
+        self.icache = {}                   # itinerary_id -> result dict
         self.locks = {}
         self.meta = threading.Lock()
         self.fail = 0                      # consecutive failures
@@ -173,12 +246,24 @@ class Client:
     def peek_vehicle(self, vehicle_id):
         return self.vcache.get("v:" + str(vehicle_id))
 
+    def peek_itinerary(self, itinerary_id):
+        return self.icache.get("i:" + str(itinerary_id))
+
+    def active_vehicles(self, max_age, now=None):
+        """[(vehicle_id, result)] of vehicles with a fresh successful GPS answer."""
+        now = now or time.time()
+        out = []
+        for skey, res in list(self.vcache.items()):
+            if skey.startswith("v:") and res.get("status") == "ok" and now - res.get("fetched", 0) <= max_age:
+                out.append((skey[2:], res))
+        return out
+
     def _get(self, cache, prefix, key, path, parser, empty_ttl, max_age, background, wait):
         skey = prefix + str(key)
         now = time.time()
 
         def fresh(h, t):
-            return bool(h and t - h["fetched"] <= (max(max_age, empty_ttl) if h["status"] == "empty" else max_age))
+            return bool(h and t - h["fetched"] <= (empty_ttl if h["status"] == "empty" else max_age))
         hit = cache.get(skey)
         if fresh(hit, now):
             return hit
@@ -246,6 +331,18 @@ class Client:
             res.setdefault("data", res.get("payload"))
         return res
 
+    def get_itinerary(self, itinerary_id, max_age=TTL_ITIN, background=False, wait=5.0):
+        """Stops of one app itinerary (id -> GTFS stop code): {status, stops, fetched, stale} or None."""
+        iid = str(itinerary_id)
+        if not ENABLED or not valid_id(iid):
+            return None
+        res = self._get(self.icache, "i:", iid, "paradasItinerario?idItinerario=%s" % iid,
+                        parse_itinerary, TTL_ITIN_EMPTY, max_age, background, wait)
+        if res is not None:
+            res.setdefault("itinerary_id", iid)
+            res.setdefault("stops", res.get("payload") or [])
+        return res
+
     def stats(self):
         now = time.time()
         state = "off" if not ENABLED else "paused" if now < self.open_until else \
@@ -253,6 +350,7 @@ class Client:
         return {"state": state, "requests_hour": sum(1 for t in self.sent if now - t < 3600),
                 "errors_hour": sum(1 for t in self.errors if now - t < 3600),
                 "cached": len(self.cache), "vehicles_cached": len(self.vcache),
+                "itineraries_cached": len(self.icache),
                 "last_ok": int(self.last_ok) or None, "last_error": self.last_error,
                 "paused_for": max(0, int(self.open_until - now))}
 

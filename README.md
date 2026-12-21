@@ -310,11 +310,15 @@ The official Android app (`https://dbus.eus/descargas/dbus-22.apk`) uses a fast 
   every few seconds. The public GTFS-RT vehicle list is read **only as the index of active vehicle ids and their
   scheduled trip**; its coordinates and timestamps are ignored and `advance_fix` is not used for Dbus. There is no
   bulk vehicle endpoint in the app, so the tracker asks one request per active vehicle while somebody is polling
-  `/api/vehicles`. If a trip has no fresh GPS observation, its position is interpolated from the `tiemposParada`
-  arrivals (`est` vehicles), using a small stop set cover polled in the background.
+  `/api/vehicles`. At night the Open Data vehicle feed is empty even when some buses run: then the tracker probes
+  the bus numbers listed on Dbus's fleet page in small background batches, and ties a new vehicle to its route and
+  stops through the app's itinerary definition (`paradasItinerario`). If a trip has no fresh GPS observation, its
+  position is interpolated from the `tiemposParada` arrivals (`est` vehicles), using a small stop set cover polled
+  in the background.
 - Requests are rate limited to 2 per second by default (token bucket, burst 4, interactive stop requests keep a
   reserved share), cached, and circuit-broken with back-off. `DBUS_LIVE=0` disables everything, `DBUS_RATE` changes
-  the requests per second, `DBUS_MAX_STOPS` (default 40) limits the fallback stop poller, `DBUS_LANGUAGE` changes
+  the requests per second, `DBUS_MAX_STOPS` (default 40) limits the fallback stop poller, `DBUS_PROBE_BATCH`
+  (default 40) limits fleet-id probes per tracker cycle when the public roster is empty, and `DBUS_LANGUAGE` changes
   the `idioma` parameter (default `eu`).
 
 ### Metro Bilbao: live arrivals from the website API
