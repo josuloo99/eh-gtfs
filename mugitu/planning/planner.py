@@ -398,8 +398,8 @@ def _overlay(net, days, now):
     blocked, rtp = set(), {}
     blocked_m, rtp_m = set(), {}
     dset = {d: di for di, d in enumerate(days)}
-    slugs = [s for s in net.slugs if core.AGENCIES[s]["rt"].get("trips") or core.is_lb(s)]
-    core.refresh([s for s in slugs if core.AGENCIES[s]["rt"].get("trips")], ["trips"])
+    slugs = [s for s in net.slugs if core.AGENCIES[s]["rt"].get("trips") or core.is_lb(s) or core.is_db(s)]
+    core.refresh([s for s in slugs if core.AGENCIES[s]["rt"].get("trips") and not core.is_db(s)], ["trips"])
     for slug in slugs:
         si = net.slugs.index(slug)
         db, gm, loc = core.DBS[slug], net.gid[slug], net.loc[si]

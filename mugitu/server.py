@@ -86,7 +86,8 @@ def api(path, q):
         res = core.day_departures(slug, sid, kind, line=line) if whole_day else \
             core.departures(slug, sid, kind, int(_f(q, "limit", 15)), line=line)
         trips_stat = core.feed_stats(slug, "trips") if info["rt"].get("trips") else {"status": "none"}
-        rt_status = core.lb_status(res or []) if core.is_lb(slug) else trips_stat["status"]
+        rt_status = core.lb_status(res or []) if core.is_lb(slug) else \
+            core.db_status(res or []) if core.is_db(slug) else trips_stat["status"]
         extra = {"lines": core.station_lines(peers, sid)} if _s(q, "lines") == "1" else {}
         if whole_day:
             extra["whole_day"] = True
@@ -347,6 +348,7 @@ def main():
     threading.Thread(target=core.updater_loop, daemon=True).start()
     threading.Thread(target=core.lb_tracker_loop, daemon=True).start()
     threading.Thread(target=core.bz_tracker_loop, daemon=True).start()
+    threading.Thread(target=core.db_tracker_loop, daemon=True).start()
     planner.start()
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     srv.daemon_threads = True

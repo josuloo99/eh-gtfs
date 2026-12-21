@@ -123,7 +123,7 @@ index (`data-index.json`) reports a newer timetable. Real-time `.pb` feeds are f
       paths.py           repository folders: data/, feeds/, static/
       gtfs/              timetable data: store.py (SQLite import/queries), sources.py (where each feed comes from),
                          staticfeeds.py (hand-typed feeds), region.py (territory outline)
-      live/              real-time providers: gtfsrt.py (protobuf reader), lurraldebus.py, bizkaibus.py, villavesa.py
+      live/              real-time providers: gtfsrt.py (protobuf reader), dbus.py, lurraldebus.py, bizkaibus.py, villavesa.py
       planning/          directions: planner.py, walk.py (walking router client), places.py + places.json
     static/              the web app (HTML, JS, CSS, service worker, icons)
     feeds/               timetables typed by hand from PDFs (+ their shapes)
@@ -278,40 +278,43 @@ Settings (optional environment variables, e.g. under `environment:` in `docker-c
 `LURRALDEBUS_RATE` (requests/s, default 1.0) and `LURRALDEBUS_MAX_STOPS` (default 60) tune the limits. The Info tab shows the source status per
 operator.
 
-## Old GPS fixes (Dbus, Bizkaibus)
+## Old GPS fixes (Bizkaibus, Metro Bilbao, ...)
 
-The Open Data Euskadi vehicle feeds are written well after the GPS fixes are taken. For Dbus the feed is rebuilt about
-once a minute and each bus reports about every 90 s, so a position is between 100 s and 215 s old when the app gets
-it (about 2.5 minutes on average); in a city that is 400 m or more. Its trip updates carry only the next stop and a
-delay that is almost always 0, so they add no arrival times.
+Some Open Data Euskadi vehicle feeds are written well after the GPS fixes are taken. Bizkaibus snapshots are 130-215 s
+old when the app gets them (not moved the median error is about 700 m, advanced 450 m); Metro Bilbao 150 s, Alavabus
+120 s, Tuvisa 95 s; Renfe, 11 s, is not moved. `core.advance_fix` moves each fix forward along the bus's route (the
+trip's shape) by the age of the fix, following the timetable: the point where the bus was seen becomes a scheduled
+time, that time is advanced by the age of the fix, and the schedule gives the position. The bus must be on its route
+(within 120 m) and between the stops around the one it is heading to; the move is limited to 240 s. Buses that do not
+match (no shape, off route) stay where they were reported. The vehicle card says when a position was moved, and by
+about how much; the time shown is still the fix's.
 
-`core.advance_fix` moves each fix forward along the bus's route (the trip's shape) by the age of the fix, following the
-timetable: the point where the bus was seen becomes a scheduled time, that time is advanced by the age of the fix,
-and the schedule gives the position. The bus must be on its route (within 120 m) and between the stops around the one
-it is heading to; the move is limited to 240 s. Buses that do not match (no shape, off route) stay where they were
-reported. The vehicle card says when a position was moved, and by about how much; the time shown is still the fix's.
+This was measured on Dbus (339 pairs: median 409 m behind before, about 100 m after; later 906 pairs: median 91 m,
+90th percentile 286 m), but **Dbus no longer uses it**: its public feed is still old (100-215 s), and its own app API
+gives fresh GPS and stop arrivals instead (see below). Bizkaibus was measured; the other operators have not been
+measured yet. `ADVANCE_FIXES=bizkaibus,metro_bilbao,alavabus,tuvisa` changes the list and `ADVANCE_FIXES=none` turns
+it off.
 
-Measured on 339 pairs of real Dbus fixes (a fix predicted from an earlier one of the same bus): without the
-correction the shown bus was a median 409 m behind the real one along its route and 344 m away in a straight line
-(90th percentile 654 m); with it the bias is about 0 m and the median error about 100 m (90th percentile 300 m).
-Limiting how many stops ahead a bus may be moved made it worse, so there is no such limit. Checked again later on 906
-more pairs (fix ages 60-215 s): median error 91 m, 90th percentile 286 m, against 360 m and 710 m for the unmoved
-fix; adding a dwell time per stop (5-45 s) to the timetable does not help (equal or worse), so none is used.
+### Dbus: live arrivals and GPS from the app API
 
-Dbus's own website estimates the arrival at a stop (`admin-ajax.php?action=calcula_parada`, POST, with a `security`
-nonce that the line pages embed, an internal `parada` id per stop from each line's `<n>markers.xml`, and a session
-cookie). It answers one stop per request (1-4 s each) with the next bus of every line, in whole minutes. It was
-compared with the correction above on 463 estimates, against when the buses really reached the stop (from their later
-fixes): for buses 0-5 minutes away the estimate is better by about 15 s at the median (30 s against 45 s); from 6 to 12
-minutes it is about the same, and beyond 12 minutes it is just the timetable (median error 19 minutes). Covering every
-bus would take one request per active stop, which is too much for that site (it is a WordPress admin endpoint, and
-it prints its own SQL in the answer), for a gain of about 60 m. So it is **not** used for the map. If someone wants
-live "next bus" times in the stop view (the estimate is good there), it would be done like the Lurraldebus arrivals.
+The official Android app (`https://dbus.eus/descargas/dbus-22.apk`) uses a fast JSON service at
+`http://app.dbus.eus/SSIIMovilWSv2/ws/cons/` (`mugitu/live/dbus.py`):
 
-It is enabled for Dbus, Bizkaibus, Metro Bilbao, Alavabus and Tuvisa (Bizkaibus: snapshots 130-215 s old; not moved the
-median error is about 700 m, advanced 450 m; Metro Bilbao 150 s old, Alavabus 120 s, Tuvisa 95 s; Renfe, 11 s, is not
-moved). Dbus and Bizkaibus were measured; the other three have not been measured yet.
-`ADVANCE_FIXES=dbus,bizkaibus,...` changes the operators, `ADVANCE_FIXES=none` turns it off.
+- `tiemposParada?codParada=<GTFS stop_id>&idioma=eu` gives every line's next buses at a stop in ~0.1 s (whole
+  minutes, no vehicle id). `codParada` is the **GTFS stop_id** (`34` for Boulevard 17), not the website's internal
+  `parada_id` (`1587`, from the WordPress markers XML, whose per-line maps have duplicates and zero-padded ids).
+  Each prediction is matched to a scheduled Dbus trip (same line, closest time, destination tokens) and stored as a
+  synthetic trip update: the station view shows live times, the trip page carries the delay, and the planner uses it.
+- `datosVehiculo?codVehiculo=<id>&codEmpresa=1&petItinerario=false` gives one vehicle's current GPS position, refreshed
+  every few seconds. The public GTFS-RT vehicle list is read **only as the index of active vehicle ids and their
+  scheduled trip**; its coordinates and timestamps are ignored and `advance_fix` is not used for Dbus. There is no
+  bulk vehicle endpoint in the app, so the tracker asks one request per active vehicle while somebody is polling
+  `/api/vehicles`. If a trip has no fresh GPS observation, its position is interpolated from the `tiemposParada`
+  arrivals (`est` vehicles), using a small stop set cover polled in the background.
+- Requests are rate limited to 2 per second by default (token bucket, burst 4, interactive stop requests keep a
+  reserved share), cached, and circuit-broken with back-off. `DBUS_LIVE=0` disables everything, `DBUS_RATE` changes
+  the requests per second, `DBUS_MAX_STOPS` (default 40) limits the fallback stop poller, `DBUS_LANGUAGE` changes
+  the `idioma` parameter (default `eu`).
 
 ### Bizkaibus: positions from the stop arrival service
 
@@ -326,8 +329,8 @@ place the bus on its route right now.
   order of their distance to it, and the first bus listed is the first of them that has not already gone by (a bus
   cannot move backwards) and could have got there at a possible speed (28 m/s) since its snapshot; the second listed is
   the next one. A match becomes an observation (`trip`, metres along the route, time) that is advanced along the
-  timetable by its age for as long as it is at most 90 s old; after that, or without one, the snapshot is advanced as
-  for Dbus. The vehicle card says which one was used.
+  timetable by its age for as long as it is at most 90 s old; after that, or without one, the snapshot is advanced along
+  the timetable. The vehicle card says which one was used.
 - **Who is asked.** Only while a client shows buses on the map (the same map areas the Lurraldebus tracker follows),
   only about buses in view, and the fewest stops that show them: stops 350 m to 8 km ahead of each bus, chosen greedily
   by how many buses they reveal (two per line). A city view needs about 50 stops per round (about 8 buses per request
