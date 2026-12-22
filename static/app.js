@@ -89,6 +89,7 @@ const S = {
   nearby: null,
   me: null,
   alerts: [],
+  infoQuery: '', infoData: null,
   linesAgency: ls.get('linesAgency') || '',
   agencyQuery: '',
   routesCache: {},
@@ -332,6 +333,7 @@ function hasScope() { const a = S.filters.agencies; return !!S.filters.line || (
 function vehiclesClustered() { return map.getZoom() < VEHICLE_MIN_ZOOM && !hasScope() && !S.focus; }
 function vehicleVisible(v) {
   const f = S.filters;
+  if (S.focus && S.focus.hide) return false;
   if (!f.modes.has(v.mode)) return false;
   if (f.agencies && !f.agencies.has(v.agency)) return false;
   if (f.line && !(v.agency === f.line.agency && v.route_id === f.line.route_id)) return false;
@@ -370,14 +372,42 @@ function clusterVehicles(list) {
     const p = map.project([v.lat, v.lon], z);
     const k = Math.floor(p.x / CLUSTER_PX) + ':' + Math.floor(p.y / CLUSTER_PX);
     let c = cells.get(k);
-    if (!c) cells.set(k, c = { n: 0, lat: 0, lon: 0, modes: {}, pts: [] });
+    if (!c) cells.set(k, c = { key: k, n: 0, lat: 0, lon: 0, modes: {}, pts: [] });
     c.n++; c.lat += v.lat; c.lon += v.lon; c.modes[v.mode] = (c.modes[v.mode] || 0) + 1; c.pts.push([v.lat, v.lon]);
   }
-  return [...cells.values()].map(c => Object.assign(c, { lat: c.lat / c.n, lon: c.lon / c.n }));
+  const out = [...cells.values()].map(c => {
+    const lat = c.lat / c.n, lon = c.lon / c.n;
+    return Object.assign(c, { lat, lon, screen: map.project([lat, lon], z) });
+  }).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  // bubbles can share a grid edge when their centroids are close; nudge later ones to the nearest free spot
+  const placed = [];
+  for (const c of out) {
+    const r = clusterSize(c) / 2 + 4;
+    const free = p => placed.every(o => Math.hypot(p.x - o.x, p.y - o.y) >= r + o.r);
+    let p = c.screen;
+    if (!free(p)) {
+      const [cx, cy] = c.key.split(':').map(Number);
+      const seed = (cx || 0) * 1.7 + (cy || 0) * 0.9;
+      let found = null;
+      for (let dist = 10; dist <= 88 && !found; dist += 8) {
+        for (let a = 0; a < 12; a++) {
+          const th = seed + a * Math.PI / 6;
+          const q = { x: c.screen.x + Math.cos(th) * dist, y: c.screen.y + Math.sin(th) * dist };
+          if (free(q)) { found = q; break; }
+        }
+      }
+      if (found) p = found;
+    }
+    placed.push({ x: p.x, y: p.y, r });
+    const ll = map.unproject(L.point(p.x, p.y), z);
+    c.lat = ll.lat; c.lon = ll.lng;
+  }
+  return out;
 }
+function clusterSize(c) { return Math.round(Math.min(58, 30 + Math.sqrt(c.n) * 5)); }
 function clusterIcon(c) {
   const kinds = Object.keys(c.modes);
-  const size = Math.round(Math.min(58, 30 + Math.sqrt(c.n) * 5));
+  const size = clusterSize(c);
   // one mode: that mode's colour with text that contrasts with it; mixed: the theme's ink colours (dark on light, light on dark)
   const mc = kinds.length === 1 ? MODE_COLOR[kinds[0]] : '';
   const style = mc ? `background:${mc};color:${isHex(mc.slice(1)) && lum(mc.slice(1)) > .45 ? '#111' : '#fff'}` : '';
@@ -458,8 +488,10 @@ function openVehicle(id) {
   const v = e.v;
   S.selVeh = id;
   showPoint(v.lat, v.lon);
-  if (v.trip_id) go({ name: 'trip', agency: v.agency, trip: v.trip_id, date: v.date || '', vid: id, data: null }, S.tab === 'lines' ? 'lines' : 'stops');
-  else go({ name: 'vehicle', vid: id }, S.tab === 'lines' ? 'lines' : 'stops');
+  if (v.trip_id) {
+    go({ name: 'trip', agency: v.agency, trip: v.trip_id, date: v.date || '', vid: id, data: null }, S.tab === 'lines' ? 'lines' : 'stops');
+    if (isMobile()) setSheet('full');
+  } else go({ name: 'vehicle', vid: id }, S.tab === 'lines' ? 'lines' : 'stops');
 }
 function renderVehicle(body) {
   const v = findVehicle(S.view);
@@ -565,15 +597,44 @@ const ymdToDate = ymd => new Date(+ymd.slice(0, 4), +ymd.slice(4, 6) - 1, +ymd.s
 const dateToYmd = d => d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate());
 const ymdAdd = (ymd, n) => { const d = ymdToDate(ymd); d.setDate(d.getDate() + n); return dateToYmd(d); };
 const ymdIso = ymd => ymd.slice(0, 4) + '-' + ymd.slice(4, 6) + '-' + ymd.slice(6, 8);
-const ymdLong = ymd => ymdToDate(ymd).toLocaleDateString(S.lang, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
-const ymdShort = ymd => ymdToDate(ymd).toLocaleDateString(S.lang, { day: 'numeric', month: 'short', year: 'numeric' });
+// Dates are spelled out here instead of with Intl: some Chromium builds (Linux packages, for example) have no
+// Basque locale data and silently format 'eu' as English.
+const DATE_WORDS = {
+  eu: { wd: ['igandea', 'astelehena', 'asteartea', 'asteazkena', 'osteguna', 'ostirala', 'larunbata'],
+        wds: ['ig.', 'al.', 'ar.', 'az.', 'og.', 'or.', 'lr.'], mon: ['urt.', 'ots.', 'mar.', 'api.', 'mai.', 'eka.', 'uzt.', 'abu.', 'ira.', 'urr.', 'aza.', 'abe.'] },
+  es: { wd: ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'],
+        wds: ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'], mon: ['ene.', 'feb.', 'mar.', 'abr.', 'may.', 'jun.', 'jul.', 'ago.', 'sep.', 'oct.', 'nov.', 'dic.'] },
+  fr: { wd: ['dimanche', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi'],
+        wds: ['dim.', 'lun.', 'mar.', 'mer.', 'jeu.', 'ven.', 'sam.'], mon: ['janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin', 'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.'] },
+  en: { wd: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
+        wds: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'], mon: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] },
+};
+const dateParts = ymd => { const d = ymdToDate(ymd), l = S.lang in DATE_WORDS ? S.lang : 'en', w = DATE_WORDS[l]; return { d, l, w, y: d.getFullYear(), m: d.getMonth(), dd: d.getDate() }; };
+function ymdLong(ymd) {
+  const { d, l, w, y, m, dd } = dateParts(ymd), wd = w.wd[d.getDay()];
+  if (l === 'es') return `${wd}, ${dd} de ${['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'][m]} de ${y}`;
+  if (l === 'fr') return `${wd} ${dd} ${['janvier','février','mars','avril','mai','juin','juillet','août','septembre','octobre','novembre','décembre'][m]} ${y}`;
+  if (l === 'en') return `${wd}, ${w.mon[m]} ${dd}, ${y}`;
+  return `${y}/${pad(m + 1)}/${pad(dd)}, ${wd}`;
+}
 const pickErr = e => t(e === 'bad_date' ? 'date_out_of_range' : e);
-const ymdMedium = ymd => ymdToDate(ymd).toLocaleDateString(S.lang, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+function ymdMedium(ymd) {
+  const { d, l, y, m, dd, w } = dateParts(ymd), wd = w.wds[d.getDay()], mon = w.mon[m];
+  if (l === 'es') return `${wd}, ${dd} ${mon} ${y}`;
+  if (l === 'fr') return `${wd} ${dd} ${mon} ${y}`;
+  if (l === 'en') return `${wd}, ${mon} ${dd}, ${y}`;
+  return `${y} ${mon} ${dd}, ${wd}`;
+}
 /** "Today", "Tomorrow", "In 3 days", "2 days ago" in the current language. */
 function ymdRelative(ymd, today) {
   const diff = Math.round((ymdToDate(ymd) - ymdToDate(today)) / 86400000);
   let txt;
-  try { txt = new Intl.RelativeTimeFormat(S.lang, { numeric: 'auto' }).format(diff, 'day'); } catch (e) { txt = ymdLong(ymd); }
+  if (diff === 0) txt = t('today');
+  else if (diff === 1) txt = t('tomorrow');
+  else if (diff === -1) txt = t('yesterday');
+  else if (diff > 1 && diff <= 7) txt = t('in_days').replace('{n}', diff);
+  else if (diff < -1 && diff >= -7) txt = t('days_ago').replace('{n}', -diff);
+  else txt = ymdLong(ymd);
   return txt.charAt(0).toUpperCase() + txt.slice(1);
 }
 /** Date selector at the top of the station and line views. The row never changes size: [<] [date] [>],
@@ -607,27 +668,40 @@ function applyDate(date) {
 function renderDateUi() { if (S.view.name === 'station' && S.view.data) drawStationHeader($('#panel-body')); else if (S.view.name === 'route') drawRouteTT(); }
 
 // ───────────────────────────────────────────────────────────── navigation
+let navDepth = 0;         // number of in-app detail views pushed on top of the current section
 function resetOverlays() { clearRouteLayer(); selLayer.clearLayers(); S.selVeh = null; setFocus(null); }
 function setTab(tab) {
-  S.tab = tab; S.hist = []; S.view = { name: tab === 'stops' ? 'home' : tab === 'lines' ? 'lines' : tab };
+  S.tab = tab; S.hist = []; navDepth = 0; S.view = { name: tab === 'stops' ? 'home' : tab === 'lines' ? 'lines' : tab };
   resetOverlays();
   render();
 }
-/** Push the current view on the history stack and switch to `view` (inside `tab`). */
+function viewHash(v) {
+  if (v.name === 'station') return '#s=' + encodeURIComponent(v.agency + '|' + v.id + (v.date ? '|' + v.date : ''));
+  if (v.name === 'route') return '#r=' + encodeURIComponent(v.agency + '|' + v.route);
+  if (v.name === 'trip') return '#t=' + encodeURIComponent(v.agency + '|' + v.trip + (v.sched && v.date ? '|' + v.date : ''));
+  return '';
+}
+function pageState() {
+  const v = S.view, keep = { name: v.name };
+  if (v.name === 'station') Object.assign(keep, { agency: v.agency, id: v.id, date: v.date || null });
+  else if (v.name === 'route') Object.assign(keep, { agency: v.agency, route: v.route, date: v.date || null });
+  else if (v.name === 'trip') Object.assign(keep, { agency: v.agency, trip: v.trip, date: v.date, sched: !!v.sched });
+  else if (v.name === 'vehicle') keep.vid = v.vid;
+  return { mugitu: true, view: keep, tab: S.tab, depth: navDepth };
+}
+/** Push `view` (inside `tab`) on the browser history and switch to it. */
 function go(view, tab) {
   S.hist.push({ view: S.view, tab: S.tab });
-  history.pushState(null, '', location.href);   // so the phone's Back button steps back inside the app
   S.view = view; S.tab = tab || S.tab;
-  expandSheet(); render();
+  expandSheet();
+  navDepth++;
+  const keepPlan = view.name === 'plan' && (location.hash || '').startsWith('#plan&');
+  history.pushState(pageState(), '', keepPlan ? location.hash : (viewHash(view) || location.pathname));
+  render();
 }
 function back() {
-  const h = S.hist.pop();
-  if (!h) { setTab(S.tab === 'lines' ? 'lines' : 'stops'); return; }
-  S.view = h.view; S.tab = h.tab;
-  resetOverlays();
-  if (S.view.name === 'station' || S.view.name === 'trip') S.view.data = null;
-  if (S.view.vid) S.selVeh = S.view.vid;
-  render();
+  S.hist = [];
+  setTab(S.tab === 'lines' ? 'lines' : 'stops');
 }
 let lastPlanHash = '', lastPlanHashAt = 0;
 function openSharedPlanHash(raw = location.hash || '') {
@@ -638,21 +712,34 @@ function openSharedPlanHash(raw = location.hash || '') {
   planFromHash(new URLSearchParams(raw.slice(6)));
   return true;
 }
-window.addEventListener('popstate', () => {
+window.addEventListener('popstate', ev => {
+  const st = ev.state;
+  if (st && st.mugitu && st.view) {
+    // Restore the view stored in the history entry itself, so both Back and Forward work.
+    if (st.view.name === 'plan' || !openSharedPlanHash()) {
+      navDepth = st.depth || 0;
+      S.view = st.view; S.tab = st.tab || S.tab; S.hist = [];
+      resetOverlays();
+      if (S.view.name === 'station' || S.view.name === 'trip') S.view.data = null;
+      if (S.view.vid) S.selVeh = S.view.vid;
+      render();
+      return;
+    }
+  }
   if (openSharedPlanHash()) return;
-  if (S.hist.length) back(); else setHash();
+  if (S.hist.length) { back(); return; }
+  navDepth = 0; setHash();
 });
 window.addEventListener('hashchange', () => { openSharedPlanHash(); });
 const DETAIL_VIEWS = ['station', 'trip', 'vehicle', 'route'];
 /** Leave a station / trip / vehicle / line view and show the whole network again. */
 function closeDetail() {
-  const n = S.hist.length;
   if (S.view.name === 'route' && S.filters.line) { S.filters.line = null; filtersChanged(); }   // that filter came with opening the line
   S.hist = [];
+  if (navDepth > 0) { history.go(-navDepth); return; }   // return to the section entry those views were pushed on
   S.view = { name: S.tab === 'lines' ? 'lines' : 'home' };
   resetOverlays();
   render();
-  if (n) history.go(-n);   // drop the browser entries those views pushed
 }
 function setFocus(f) { S.focus = f; drawVehicles(); }
 function clearRouteLayer() { routeLayer.clearLayers(); }
@@ -687,16 +774,12 @@ function updateTitle() {
   document.title = part ? part + ' · Mugitu' : t('app_title');
 }
 function setHash() {
-  const v = S.view;
+  const v = S.view, state = pageState();
   if (v.name === 'plan') {    // the planner keeps/refreshes its own #plan&… link
-    if (!(location.hash || '').startsWith('#plan&')) history.replaceState(null, '', location.pathname);
+    history.replaceState(state, '', (location.hash || '').startsWith('#plan&') ? location.pathname + location.search + location.hash : location.pathname);
     return;
   }
-  let h = '';
-  if (v.name === 'station') h = '#s=' + encodeURIComponent(v.agency + '|' + v.id + (v.date ? '|' + v.date : ''));
-  else if (v.name === 'route') h = '#r=' + encodeURIComponent(v.agency + '|' + v.route);
-  else if (v.name === 'trip') h = '#t=' + encodeURIComponent(v.agency + '|' + v.trip + (v.sched && v.date ? '|' + v.date : ''));
-  history.replaceState(null, '', h || location.pathname);
+  history.replaceState(state, '', viewHash(v) || location.pathname);
 }
 const backBtn = () => `<button type="button" class="btn small" data-act="back">${ic('back')}${t('back')}</button>`;
 const refreshRow = txt => `<div class="row muted small" style="margin-top:8px"><span>${txt}</span><div class="grow"></div><button type="button" class="btn small" data-act="reload">${ic('refresh')}${t('refresh')}</button></div>`;
@@ -752,8 +835,9 @@ function openStation(agency, id, date) {
   if (cur.name === 'station' && cur.agency === agency && cur.id === id && !date) return;
   resetOverlays();
   const view = { name: 'station', agency, id, data: null, date: date || null };
-  if (cur.name === 'station') { S.view = view; S.tab = S.tab === 'lines' ? 'lines' : 'stops'; expandSheet(); render(); }
+  if (cur.name === 'station') { S.view = view; S.tab = S.tab === 'lines' ? 'lines' : 'stops'; render(); }
   else go(view, S.tab === 'lines' ? 'lines' : 'stops');
+  if (isMobile()) setSheet('full');   // the header fills a half sheet: the departures need the room
 }
 let depReq = 0;
 async function renderStation(body) {
@@ -789,7 +873,11 @@ async function renderStation(body) {
 function drawStationHeader(body) {
   const v0 = S.view, d = v0.data; const st = d.station;
   const fav = isFav(st.agency, st.station_id);
-  let h = `<div class="row" style="margin-bottom:8px">${backBtn()}<div class="grow"></div>
+  if (fav) {
+    const f = S.favs.find(x => x.agency === st.agency && x.station_id === st.station_id);
+    if (f && (f.lat == null || f.lon == null)) { f.lat = st.lat; f.lon = st.lon; saveFavs(); }
+  }
+  let h = `<div class="row station-actions" style="margin-bottom:8px">${backBtn()}<div class="grow"></div>
     <button type="button" class="btn small" data-act="focus-stn">${ic('target')}${t('on_map')}</button>
     <button type="button" class="btn small icon-only" data-act="share-start" aria-pressed="${!!v0.share}" title="${t('share')}" aria-label="${t('share')}">${ic('share')}</button>
     <button type="button" class="star" data-act="fav" title="${fav ? t('remove_fav') : t('add_fav')}" aria-label="${fav ? t('remove_fav') : t('add_fav')}">${ic(fav ? 'star' : 'starO')}</button></div>
@@ -909,7 +997,7 @@ function alertCard(a, compact, showAgency = true) {
     <div class="alert-top">${ic('warn')}${showAgency ? `<b>${esc(a.agency_name)}</b>` : ''}${(a.lines || []).length ? `<span class="muted">${esc(a.lines.slice(0, 6).join(', '))}${a.lines.length > 6 ? '…' : ''}</span>` : ''}</div>
     ${head ? `<div>${esc(head)}</div>` : ''}
     ${description}
-    ${a.end ? `<div class="muted">${t('until')} ${new Date(a.end * 1000).toLocaleString()}</div>` : ''}
+    ${a.end ? `<div class="muted">${t('until')} ${esc(ymdMedium(dateToYmd(new Date(a.end * 1000))) + ' ' + clock(a.end))}</div>` : ''}
     ${url ? `<div><a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${t('more')}${ic('link', 'xs')}</a></div>` : ''}</div>`;
 }
 function updateAlertBadge() {
@@ -932,24 +1020,15 @@ function drawAlerts() {
   const vis = S.alerts.filter(alertVisible);
   const rows = vis.filter(a => !q || fold(alertText(a.header) + ' ' + alertText(a.description) + ' ' + a.agency_name + ' ' + (a.lines || []).join(' ')).includes(q));
   const hidden = S.alerts.length - vis.length;
-  const expanded = new Set($$('.alert-group[open]', el).map(g => g.dataset.agency));
-  const groups = new Map();
-  rows.slice(0, 200).forEach(a => {
-    if (!groups.has(a.agency)) groups.set(a.agency, []);
-    groups.get(a.agency).push(a);
-  });
-  const sorted = [...groups].sort((a, b) => b[1].length - a[1].length || a[1][0].agency_name.localeCompare(b[1][0].agency_name));
-  const visibleExpanded = sorted.some(([agency]) => expanded.has(agency));
-  const list = sorted.length ? sorted.map(([agency, alerts], i) =>
-    `<details class="alert-group" data-agency="${esc(agency)}"${expanded.has(agency) || (!visibleExpanded && i === 0 && (q || sorted.length === 1)) ? ' open' : ''}>
-      <summary><b>${esc(alerts[0].agency_name)}</b><span class="st">${t('alerts_group_count').replace('{n}', alerts.length)}</span></summary>
-      ${alerts.map(a => alertCard(a, false, false)).join('')}</details>`).join('') : `<div class="empty">${t('no_alerts')}</div>`;
-  el.innerHTML = (hidden > 0 ? `<div class="small muted" style="margin-bottom:8px">${t('alerts_hidden').replace('{n}', hidden)}</div>` : '') + list;
+  const list = rows.slice(0, 200).map(a => alertCard(a, false)).join('');
+  el.innerHTML = (hidden > 0 ? `<div class="small muted" style="margin-bottom:8px">${t('alerts_hidden').replace('{n}', hidden)}</div>` : '') +
+    (list || `<div class="empty">${t('no_alerts')}</div>`);
 }
 
 // ───────────────────────────────────────────────────────────── trip view
 function openTrip(agency, trip, date, sched) {
   go({ name: 'trip', agency, trip, date, sched: !!sched, data: null }, S.tab === 'lines' ? 'lines' : 'stops');
+  if (isMobile()) setSheet('full');
 }
 let tripReq = 0;
 async function renderTrip(body) {
@@ -987,7 +1066,7 @@ async function renderTrip(body) {
     body.innerHTML = h; body.scrollTop = keep; paintShare();
     // a live vehicle keeps the user's own zoom and position; only a scheduled trip is framed
     drawTripOnMap(d, idx, !v.fitted && !veh && !v.vid); v.fitted = true;
-    setFocus({ agency: d.agency, trip_id: sched ? '' : d.trip_id });   // a timetable for another date shows no live vehicles
+    setFocus(sched ? { hide: true } : { agency: d.agency, trip_id: d.trip_id });   // a timetable for another date shows no live vehicles
   } catch (e) { if (!v.data) body.innerHTML = `<div class="empty">${t('error')}</div>`; }
 }
 function drawTripOnMap(d, idx, fit) {
@@ -1069,6 +1148,7 @@ function drawLinesList() {
 }
 function openRoute(agency, route) {
   go({ name: 'route', agency, route, data: null }, 'lines');
+  if (isMobile()) setSheet('full');
 }
 async function renderRoute(body) {
   const v = S.view;
@@ -1153,21 +1233,33 @@ function installBlock() {
 let infoProbeBusy = false;
 function drawInfoTable(d) {
   if (S.view.name !== 'info') return;
+  S.infoData = d;
   S.agencies = Object.fromEntries(d.agencies.map(a => [a.id, a]));
   renderMapFilter();
   const st = s => s ? `<span class="st ${s.status}">${t('st_' + s.status)}${s.n ? ' ' + s.n : ''}</span>` : '<span class="muted">—</span>';
-  $('#info-t').innerHTML = `<table class="src"><tr><th>${t('src_operator')}</th><th>${t('src_veh')}</th><th>${t('src_trips')}</th><th>${t('src_alerts')}</th></tr>` +
-    byRegion(d.agencies).map(([r, l]) => `<tr class="region-row"><th colspan="4">${esc(regionName(r))}</th></tr>` + l.map(a => `<tr><td>${esc(a.name)}<div class="muted small">${a.ready ? (a.modes || []).map(m => modeSvg(m, 'sm')).join('') + ' ' + esc((a.gtfs_updated || '').slice(0, 16)) : (a.importing ? t('importing') : esc(a.error || ''))}</div>${a.rt.arrivals ? `<div class="muted small">${t('src_arrivals')}: ${st(a.rt.arrivals)}</div>` : ''}</td>
-    <td>${st(a.rt.vehicles)}</td><td>${st(a.rt.trips)}</td><td>${st(a.rt.alerts)}</td></tr>`).join('')).join('') + '</table>' +
+  const q = fold(S.infoQuery || '');
+  const agencies = d.agencies.filter(a => !q || fold([a.name, a.region, ...(a.modes || []).map(modeLabel), a.error || ''].join(' ')).includes(q));
+  const rows = byRegion(agencies).map(([r, l]) => `<tr class="region-row"><th colspan="4">${esc(regionName(r))}</th></tr>` + l.map(a =>
+    `<tr><td>${esc(a.name)}<div class="muted small">${a.ready ? (a.modes || []).map(m => modeSvg(m, 'sm')).join('') + ' ' + esc((a.gtfs_updated || '').slice(0, 16)) : (a.importing ? t('importing') : esc(a.error || ''))}</div>${a.rt.arrivals ? `<div class="muted small">${t('src_arrivals')}: ${st(a.rt.arrivals)}</div>` : ''}</td>
+    <td>${st(a.rt.vehicles)}</td><td>${st(a.rt.trips)}</td><td>${st(a.rt.alerts)}</td></tr>`).join('')).join('');
+  $('#info-t').innerHTML = `<table class="src"><thead><tr><th>${t('src_operator')}</th><th>${t('src_veh')}</th><th>${t('src_trips')}</th><th>${t('src_alerts')}</th></tr></thead><tbody>` +
+    (rows || `<tr><td colspan="4"><div class="empty">${t('no_operators')}</div></td></tr>`) + `</tbody></table>` +
     `<p class="small muted">${t('updated_lbl')} ${clockS(d.time)}</p>`;
 }
 async function renderInfo(body) {
+  const themeChoice = pinnedTheme() || 'system';
   body.innerHTML = `<h2>${t('language')}</h2>
     <div class="seg" role="group" aria-label="${t('language')}">${LANGS.map(([c, n]) =>
       `<button type="button" class="${S.lang === c ? 'on' : ''}" lang="${c}" data-act="lang" data-lang="${c}" aria-pressed="${S.lang === c}">${n}</button>`).join('')}</div>
+    <h2>${t('theme_title')}</h2>
+    <div class="seg" role="group" aria-label="${t('theme_title')}">${['light', 'dark', 'system'].map(k =>
+      `<button type="button" class="${themeChoice === k ? 'on' : ''}" data-act="theme-mode" data-theme="${k}" aria-pressed="${themeChoice === k}">${t('theme_' + k)}</button>`).join('')}</div>
     ${installBlock()}
-    <h2>${t('src_title')}</h2><p class="small muted" style="margin:0 0 8px">${t('src_intro')}</p><div id="info-t"><div class="empty">${t('loading')}</div></div>
+    <h2>${t('src_title')}</h2><p class="small muted" style="margin:0 0 8px">${t('src_intro')}</p>
+    <input type="search" id="info-q" value="${esc(S.infoQuery)}" placeholder="${t('filter_agencies_search')}" autocomplete="off" aria-label="${t('filter_agencies_search')}">
+    <div id="info-t"><div class="empty">${t('loading')}</div></div>
     <p class="credit">${t('credit')}</p>`;
+  $('#info-q').addEventListener('input', e => { S.infoQuery = e.target.value; if (S.infoData) drawInfoTable(S.infoData); });
   try {
     const d = await api('agencies');
     if (S.view.name !== 'info') return;
@@ -1187,11 +1279,11 @@ function renderSuggest(d) {
   let h = '';
   const sect = (title, items, fn) => { if (!items.length) return; h += `<li class="hd">${title}</li>`; items.forEach(x => { sugData.push(x); h += fn(x, sugData.length - 1); }); };
   sect(t('search_lines'), d.routes.slice(0, 6).map(r => Object.assign({ type: 'route' }, r)),
-    (r, i) => `<li data-i="${i}">${badge(r)}<div class="grow ellipsis">${esc(r.long || r.line)} <span class="muted small">${esc(r.agency_name)}</span></div></li>`);
+    (r, i) => `<li data-i="${i}">${badge(r)}<div class="grow"><div class="ellipsis">${esc(r.long || r.line)}</div><div class="muted small ellipsis">${esc(r.agency_name)}</div></div></li>`);
   sect(t('search_ops'), d.operators.slice(0, 4).map(o => Object.assign({ type: 'operator' }, o)),
     (o, i) => `<li data-i="${i}"><span class="mi">${ic('bus')}</span><div class="grow ellipsis"><b>${esc(o.name)}</b></div></li>`);
   sect(t('search_stops'), d.results.map(s => Object.assign({ type: 'station' }, s)),
-    (s, i) => `<li data-i="${i}"><span class="mode-ic">${modeIcons(s.modes)}</span><div class="grow ellipsis"><b>${esc(s.name)}</b> <span class="muted small">${esc(s.agency_name)}</span></div></li>`);
+    (s, i) => `<li data-i="${i}"><span class="mode-ic">${modeIcons(s.modes)}</span><div class="grow"><div class="ellipsis"><b>${esc(s.name)}</b></div><div class="muted small ellipsis">${esc(s.agency_name)}</div></div></li>`);
   sugEl.innerHTML = h || `<li class="muted pad">${t('no_results')}</li>`;
   sugSel = -1; sugEl.hidden = false;
 }
@@ -1264,11 +1356,16 @@ function setTheme(th) {
   $$('meta[name=theme-color]').forEach(m => { m.removeAttribute('media'); m.content = cssv('--surface'); });
   updateThemeBtn(); applyBasemap(); loadStations(); drawVehicles();
 }
+function updateThemeModes() {
+  const active = pinnedTheme() || 'system';
+  $$('[data-act="theme-mode"]').forEach(b => { const on = b.dataset.theme === active; b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); });
+}
 function syncTheme() {       // from the stored choice (or the system) to the page; also after another tab changed it
   const pinned = pinnedTheme();
   $('meta[name=color-scheme]').content = pinned || 'light dark';
   const th = pinned || (sysDark.matches ? 'dark' : 'light');
   if (th !== theme()) setTheme(th);
+  updateThemeModes();
 }
 $('#btn-theme').addEventListener('click', () => {
   const target = theme() === 'dark' ? 'light' : 'dark';
@@ -1455,12 +1552,12 @@ document.addEventListener('click', ev => {
     case 'share-cancel': toggleShare(false); break;
     case 'share-go': doShare(); break;
     case 'share-line': shareLine(); break;
-    case 'back': S.hist.length ? history.back() : back(); break;
+    case 'back': navDepth > 0 ? history.back() : back(); break;
     case 'reload': render(); break;
     case 'fav': {
       const st = S.view.data && S.view.data.station; if (!st) break;
       if (isFav(st.agency, st.station_id)) S.favs = S.favs.filter(f => !(f.agency === st.agency && f.station_id === st.station_id));
-      else S.favs.push({ agency: st.agency, station_id: st.station_id, name: st.name, modes: st.modes });
+      else S.favs.push({ agency: st.agency, station_id: st.station_id, name: st.name, modes: st.modes, lat: st.lat, lon: st.lon });
       saveFavs(); drawStationHeader($('#panel-body')); break;
     }
     case 'unfav': S.favs.splice(+d.i, 1); saveFavs(); render(); break;
@@ -1475,6 +1572,9 @@ document.addEventListener('click', ev => {
       if (isMobile()) setSheet('closed');
       qEl.focus(); qEl.select(); break;
     case 'lang': setLang(d.lang, true); closeLangMenu(); break;
+    case 'theme-mode':
+      if (d.theme === 'system') ls.del('theme'); else ls.set('theme', d.theme);
+      syncTheme(); break;
     case 'mapstyle': S.mapStyle = d.style; ls.set('mapStyle', d.style); applyBasemap(); renderLive(); break;
     case 'install': if (deferredInstall) { deferredInstall.prompt(); deferredInstall.userChoice.finally(() => { deferredInstall = null; if (S.view.name === 'info') render(); }); } break;
     case 'ag-all': S.filters.agencies = null; filtersChanged(); break;
@@ -1580,6 +1680,7 @@ async function loadAgencies() {
 }
 async function boot() {
   const raw = location.hash || '';
+  const near = new URLSearchParams(location.search).get('near') === '1';
   let h = '';
   try { h = decodeURIComponent(raw.slice(1)); } catch (e) { h = raw.slice(1); }
   planInit();
@@ -1599,7 +1700,7 @@ async function boot() {
   if (importing) { // first run: timetables are still being imported
     const iv = setInterval(async () => { const still = await loadAgencies(); if (!still) { clearInterval(iv); loadStations(); } }, 8000);
   }
-  if (new URLSearchParams(location.search).get('near') === '1') { history.replaceState(null, '', location.pathname); locate(); }
+  if (near) { history.replaceState(history.state, '', location.pathname); locate(); }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => { /* not on https/localhost: fine */ });
   if (h.startsWith('s=')) { const [a, id, dt] = h.slice(2).split('|'); if (a && id) openStation(a, id, /^\d{8}$/.test(dt || '') ? dt : null); }
   else if (h.startsWith('r=')) { const [a, id] = h.slice(2).split('|'); if (a && id) openRoute(a, id); }

@@ -57,7 +57,7 @@ const jKey = j => JSON.stringify(j.sig);
 /** "Tue, 24 Nov" when a moment is not today, otherwise nothing. */
 function dayTag(ts) {
   const d = new Date(ts * 1000);
-  return d.toDateString() === new Date().toDateString() ? '' : d.toLocaleDateString(S.lang, { weekday: 'short', day: 'numeric', month: 'short' });
+  return d.toDateString() === new Date().toDateString() ? '' : ymdMedium(dateToYmd(d));
 }
 const todayYmd = () => dateToYmd(new Date());
 function nextFive() { const d = new Date(Date.now() + 5 * 60000); d.setMinutes(Math.ceil(d.getMinutes() / 5) * 5, 0, 0); return d; }
@@ -79,7 +79,7 @@ function openPlan(o = {}) {
   if (o.to) pl.to = o.to;
   if (!pl.from && S.me && !o.to) pl.from = { kind: 'me', lat: S.me[0], lon: S.me[1], label: t('plan_my_loc') };
   if (S.view.name === 'plan') render(); else go({ name: 'plan' }, 'stops');
-  if (isMobile()) setSheet(pl.from && pl.to ? 'half' : 'full');
+  if (isMobile()) setSheet('full');
   if (pl.from && pl.to) planSearch();
   else { const f = pl.from ? 'to' : 'from'; setTimeout(() => { const i = $('#pf-' + f); if (i) i.focus(); }, 60); }
 }
@@ -127,7 +127,7 @@ function planPickEnd(silent) {
   map.getContainer().classList.remove('picking');
   document.body.classList.remove('picking');
   const bar = $('#pickbar'); if (bar) bar.hidden = true;
-  if (!silent && isMobile() && S.view.name === 'plan') setSheet('half');
+  if (!silent && isMobile() && S.view.name === 'plan') setSheet('full');
 }
 /** app.js calls this first on every map click: true when the click was a point being chosen. */
 function planMapClick(e) {
@@ -162,7 +162,7 @@ function planSetEnd(end, ep) {
   const c = $(`[data-act=plan-clear][data-end=${end}]`); if (c) c.hidden = false;
   planCloseSug();
   drawPlanEnds();
-  if (pl.from && pl.to) { if (isMobile()) setSheet('half'); planSearch(); }
+  if (pl.from && pl.to) { if (isMobile()) setSheet('full'); planSearch(); }
   else {
     const other = end === 'from' ? 'to' : 'from';
     if (other === 'from' && !pl.from) planLocate('from', true);      // a destination is enough: start from where I am
@@ -260,8 +260,11 @@ function planWhenHtml() {
   const min = ymdIso(lim ? lim.min > todayYmd() ? lim.min : todayYmd() : todayYmd()), max = ymdIso(lim ? lim.max : ymdAdd(todayYmd(), 60));
   return `<div class="seg pmode" role="group" aria-label="${esc(t('plan_title'))}">${['now', 'dep', 'arr'].map(m =>
       `<button type="button" class="${w.mode === m ? 'on' : ''}" data-act="plan-mode" data-mode="${m}" aria-pressed="${w.mode === m}">${esc(t('plan_' + m))}</button>`).join('')}</div>
-    ${w.mode === 'now' ? '' : `<div class="pdt"><input type="date" id="pw-date" value="${ymdIso(w.date)}" min="${min}" max="${max}" aria-label="${esc(t('plan_date'))}">
-      <input type="time" id="pw-time" value="${esc(w.time)}" aria-label="${esc(t('plan_time'))}"></div>`}
+    ${w.mode === 'now' ? '' : `<div class="pdt">
+      <label class="pdt-field"><span class="pdt-val" aria-hidden="true">${esc(ymdMedium(w.date))}</span>
+        <input type="date" id="pw-date" value="${ymdIso(w.date)}" min="${min}" max="${max}" aria-label="${esc(t('plan_date'))}"></label>
+      <label class="pdt-field"><span class="pdt-val num" aria-hidden="true">${esc(w.time)}</span>
+        <input type="time" id="pw-time" value="${esc(w.time)}" aria-label="${esc(t('plan_time'))}"></label></div>`}
 `;
 }
 function planField(end) {
@@ -300,7 +303,17 @@ function renderPlan(body) {
 }
 function wirePlanWhen() {
   const d = $('#pw-date'), tm = $('#pw-time');
-  const changed = () => { pl.when.date = d.value.replace(/-/g, '') || pl.when.date; pl.when.time = tm.value || pl.when.time; pl.res = null; planSearch(); };
+  const changed = () => {
+    if (d) {
+      pl.when.date = d.value.replace(/-/g, '') || pl.when.date;
+      const v = d.closest('.pdt-field')?.querySelector('.pdt-val'); if (v) v.textContent = ymdMedium(pl.when.date);
+    }
+    if (tm) {
+      pl.when.time = tm.value || pl.when.time;
+      const v = tm.closest('.pdt-field')?.querySelector('.pdt-val'); if (v) v.textContent = pl.when.time;
+    }
+    pl.res = null; planSearch();
+  };
   if (d) d.addEventListener('change', changed);
   if (tm) tm.addEventListener('change', changed);
 }
@@ -533,7 +546,7 @@ function planShare(key) {
 function syncPlanUrl() {
   if (S.view.name !== 'plan') return;
   const j = pl.res && pl.res.journeys.find(x => jKey(x) === pl.selKey);
-  history.replaceState(null, '', j && pl.from && pl.to ? planShareUrl(j) : location.pathname);
+  history.replaceState(history.state, '', j && pl.from && pl.to ? planShareUrl(j) : location.pathname);
 }
 /** boot() calls this for a "#plan&…" link made by planShareUrl(). */
 async function planFromHash(p) {
@@ -554,7 +567,7 @@ async function planFromHash(p) {
   const [from, to] = await Promise.all([end('f'), end('t')]);
   if (!from || !to) {
     toast(t('plan_bad'));
-    if ((location.hash || '').startsWith('#plan&')) history.replaceState(null, '', location.pathname);
+    if ((location.hash || '').startsWith('#plan&')) history.replaceState(history.state, '', location.pathname);
     return;
   }
   const at = p.get('at') || '', w = +p.get('w');
@@ -574,7 +587,6 @@ function planAct(a, d, el) {
       pl.selKey = d.key; pl.open = {};
       drawPlanRes(); planDrawSelected(true);
       syncPlanUrl();
-      if (isMobile() && sheetEl.dataset.state === 'full') setSheet('half');
       break;
     }
     case 'plan-toggle': pl.open[d.id] = !pl.open[d.id]; drawPlanRes(); break;

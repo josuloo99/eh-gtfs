@@ -1,6 +1,7 @@
 """Core logic: agency registry, GTFS updater, GTFS-RT cache and real-time merging."""
 import bisect
 import gzip
+import html
 import json
 import logging
 import math
@@ -13,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date as date_cls, datetime, timedelta
+from datetime import datetime, timedelta
 
 from .gtfs import region, sources, staticfeeds, store
 from .live import bizkaibus, dbus, gtfsrt, lurraldebus, metrobilbao, villavesa
@@ -945,13 +946,6 @@ def lb_headsign(slug, tix):
     return _lb_town[k]
 
 
-def lb_status(items):
-    """Real-time banner state for a Lurraldebus station: 'live' when any row has live data."""
-    if any(i.get("rt") for i in items):
-        return "live"
-    return "error" if LB.stats()["state"] == "paused" else "lb_none"
-
-
 def lb_agency_status(slug):
     """Status of the live-arrivals source for the Info table: n = trips currently tracked for this operator."""
     st = LB.stats()["state"]
@@ -1242,13 +1236,6 @@ def db_refresh_station(stop_ids, now=None):
         if sid in _db_stop_ids() and DB.get_stop(sid, max_age=DB_USER_AGE) is not None:
             changed |= db_fetch(sid)[1]
     return changed
-
-
-def db_status(items):
-    """Real-time banner state for a Dbus station."""
-    if any(i.get("rt") for i in items):
-        return "live"
-    return "error" if DB.stats()["state"] == "paused" else "lb_none"
 
 
 def db_agency_status():
@@ -1760,12 +1747,6 @@ def mb_tus(slug=MB_SLUG):
         return out
 
 
-def mb_status(items):
-    if any(i.get("rt") for i in items):
-        return "live"
-    return "error" if MB.stats()["state"] == "paused" else "lb_none"
-
-
 def mb_agency_status():
     st = MB.stats()
     with _mb_lock:
@@ -1989,7 +1970,6 @@ def _departures(slug, station_id, kind="dep", limit=15, now=None, route_ids=None
     cmp_ = "s2.seq>st.seq" if kind == "dep" else "s2.seq<st.seq"
     ph = ",".join("?" * len(stops))
     results = []
-    seen = set()
     for window_h in (4, 12, 30):
         results = []
         for d in candidate_days(now):
@@ -2889,13 +2869,11 @@ def trip_detail(slug, trip_id, date_str=None, now=None, sched_only=False):
 def route_detail(slug, route_id):
     db = DBS[slug]
     li = line_info(db, route_id)
-    shapes, stops = [], []
+    shapes = []
     seen_dirs = set()
     for r in db.q("SELECT shape_id, direction, headsign, COUNT(*) c, MIN(tix) tix FROM trips WHERE route_id=? "
                   "GROUP BY shape_id, direction ORDER BY c DESC", (route_id,)):
         key = r["direction"]
-        if key in seen_dirs and len(seen_dirs) >= 2:
-            continue
         if key in seen_dirs:
             continue
         seen_dirs.add(key)
@@ -3007,12 +2985,12 @@ def stations_in_bbox(s, w, n, e, limit=1500, rail_only=False):
             if lb:
                 shared[r["station_id"]] = entry
             res.append(entry)
-    return res[:limit * 3]
+    return res[:limit]
 
 
 def nearby(lat, lon, radius=600, limit=15):
     dlat = radius / 111000.0
-    dlon = radius / (111000.0 * max(0.2, abs(__import__("math").cos(__import__("math").radians(lat)))))
+    dlon = radius / (111000.0 * max(0.2, abs(math.cos(math.radians(lat)))))
     out = []
     for r in stations_in_bbox(lat - dlat, lon - dlon, lat + dlat, lon + dlon, 5000):
         r["dist"] = int(haversine(lat, lon, r["lat"], r["lon"]))
@@ -3025,6 +3003,20 @@ def nearby(lat, lon, radius=600, limit=15):
 
 # --------------------------------------------------------------------------- alerts
 
+_TAG = re.compile(r"<[^>]*>")
+
+
+def _alert_text(d):
+    """Plain text versions of a translated GTFS-RT string (some feeds, e.g. SNCF, send HTML)."""
+    out = {}
+    for lang, text in (d or {}).items():
+        if isinstance(text, str):
+            text = html.unescape(_TAG.sub(" ", text)).replace("\xa0", " ")
+            text = "\n".join(re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()).strip()
+        out[lang] = text
+    return out
+
+
 def alerts(slug_filter=None):
     now = time.time()
     slugs = [s for s, i in AGENCIES.items() if i["rt"].get("alerts") and i["ready"] and (not slug_filter or s == slug_filter)]
@@ -3034,6 +3026,7 @@ def alerts(slug_filter=None):
         f = feed_for(slug, "alerts")
         if not f or not f.data:
             continue
+        routes = DBS[slug].routes()
         for a in region_items(slug, "alerts", f.data["alerts"]):
             per = a.get("periods") or []
             if per:
@@ -3041,14 +3034,13 @@ def alerts(slug_filter=None):
                          (not p.get("end") or now <= fix_ts(slug, p["end"])) for p in per)
                 if not ok:
                     continue
-            routes = DBS[slug].routes()
             rids = [e["route_id"] for e in (a.get("entities") or []) if e.get("route_id")]
             modes = sorted({routes[r]["mode"] for r in rids if r in routes})
-            lines = sorted({(routes[r]["short"] or routes[r]["long"]) for r in rids if r in routes})
+            lines = sorted({(routes[r]["short"] or routes[r]["long"]) if r in routes else r for r in rids})
             out.append({"agency": slug, "agency_name": AGENCIES[slug]["name"], "id": a["id"],
                         "route_ids": rids, "modes": modes, "lines": lines,
-                        "header": a.get("header") or {}, "description": a.get("description") or {},
-                        "url": a.get("url") or {}, "effect": a.get("effect"), "cause": a.get("cause"),
+                        "header": _alert_text(a.get("header")), "description": _alert_text(a.get("description")),
+                        "url": _alert_text(a.get("url")), "effect": a.get("effect"), "cause": a.get("cause"),
                         "entities": a.get("entities") or [],
                         "end": fix_ts(slug, per[0]["end"]) if per and per[0].get("end") else None})
     return out

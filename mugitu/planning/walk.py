@@ -11,7 +11,6 @@ Only the Python standard library is used.
 """
 import json
 import logging
-import math
 import os
 import threading
 import time

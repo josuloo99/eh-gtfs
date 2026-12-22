@@ -23,7 +23,7 @@ import io
 import json
 import os
 import zipfile
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 
 from .. import paths
 

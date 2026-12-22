@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import core, paths
-from .planning import places, planner, walk
+from .planning import places, planner
 
 STATIC = paths.STATIC_DIR
 
@@ -67,7 +67,6 @@ def api(path, q):
         if not st:
             return {"error": "unknown station"}
         kind = "arr" if _s(q, "kind") == "arr" else "dep"
-        info = core.AGENCIES[slug]
         peers = core.lb_peers(slug, sid)
         modes = ",".join(sorted({m for p in peers for m in (core.DBS[p].station(sid)["modes"] or "").split(",") if m}))
         names = " · ".join(core.AGENCIES[p]["name"] for p in peers)
@@ -79,21 +78,17 @@ def api(path, q):
                 return {"error": "date_out_of_range", "range": lim}
             items = core.schedule_departures(peers, sid, d, kind) or []
             return {"station": dict(st, agency=slug, agency_name=names, modes=modes or st["modes"]), "kind": kind,
-                    "time": int(time.time()), "items": items, "rt_status": "sched", "date": d.strftime("%Y%m%d"),
+                    "time": int(time.time()), "items": items, "date": d.strftime("%Y%m%d"),
                     "range": lim, "alerts": []}
         line = {tuple(x.split("|", 1)) for x in q.get("line", []) if "|" in x} or None
         whole_day = _s(q, "whole_day") == "1"
         res = core.day_departures(slug, sid, kind, line=line) if whole_day else \
             core.departures(slug, sid, kind, int(_f(q, "limit", 15)), line=line)
-        trips_stat = core.feed_stats(slug, "trips") if info["rt"].get("trips") else {"status": "none"}
-        rt_status = core.lb_status(res or []) if core.is_lb(slug) else \
-            core.db_status(res or []) if core.is_db(slug) else \
-            core.mb_status(res or []) if core.is_mb(slug) else trips_stat["status"]
         extra = {"lines": core.station_lines(peers, sid)} if _s(q, "lines") == "1" else {}
         if whole_day:
             extra["whole_day"] = True
         return {**extra, "station": dict(st, agency=slug, agency_name=names, modes=modes or st["modes"]), "kind": kind,
-                "time": int(time.time()), "items": res or [], "rt_status": rt_status, "range": lim,
+                "time": int(time.time()), "items": res or [], "range": lim,
                 "alerts": [a for p in peers for a in core.alerts(p) if _alert_applies(a, p, sid, [i for i in (res or []) if i["agency"] == p])]}
     if path == "/api/station":
         # one station by id (name, position, modes): what a shared journey link needs to show its two ends
