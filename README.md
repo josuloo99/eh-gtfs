@@ -237,10 +237,13 @@ API: `/api/departures?...&whole_day=1` (today's full day with live data), `/api/
 
 ## Lurraldebus live arrivals
 
-The seven "(Lurraldebus)" operators in Gipuzkoa publish empty GTFS-RT feeds, but lurraldebus.eus has a
-real-time page per stop (`https://lurraldebus.eus/real/result/0/<stop_id>`, same stop ids as the GTFS). It lists
-the next bus of every line with minutes left and the occupancy reported by the vehicle. `mugitu/live/lurraldebus.py` reads it
-(`mugitu/core.py`, section "Lurraldebus live arrivals", does the rest):
+The seven "(Lurraldebus)" operators in Gipuzkoa publish empty GTFS-RT feeds. The official Android app calls a JSON
+API per stop (`POST https://app.lurraldebus.eus/search/ajax_parada_info_app.json` with `{"paradaId": "<stop_id>"}`,
+same stop ids as the GTFS), which gives the same next buses as the public real-time page
+(`https://lurraldebus.eus/real/result/0/<stop_id>`) in a much smaller response (~3 kB vs ~400 kB, ~60 kB gzipped)
+with `TiempoEstimado` including seconds, occupancy and the pick-up/drop-off flag. `mugitu/live/lurraldebus.py`
+uses that API first and falls back to the HTML page if it fails or changes shape (`mugitu/core.py`, section
+"Lurraldebus live arrivals", does the rest):
 
 - Both Renfe timetables are read straight from Renfe, not from the MovEuskadi copy: Cercanias
   (`ssl.renfe.com/ftransit/Fichero_CER_FOMENTO/fomento_transit.zip`) and long/medium distance
@@ -253,14 +256,15 @@ the next bus of every line with minutes left and the occupancy reported by the v
   the delay carried to the other stops, and buses appear on the map as estimated (dashed) vehicles, like Euskotren.
 - The page has no trip id, so the match is an inference. On lines with a long headway a very late bus can be
   attributed to the wrong trip (its position stays right, its "late/early" label may not).
-- Predictions are in whole minutes and can disagree slightly between stops; positions are clamped along the
-  timetable so a bus is never drawn past a stop whose announced arrival is still in the future.
+- Predictions have seconds from the app API (whole minutes when falling back to the web page) and can disagree
+  slightly between stops; positions are clamped along the timetable so a bus is never drawn past a stop whose
+  announced arrival is still in the future.
 - Occupancy is the number of passengers on board, as published by the site.
 - Destinations use the site's wording (learned per line and direction), not the lowercase GTFS route name.
 - "Drop-off only" / "Pick-up only" stops are flagged.
 - A stop with no information, or the site being down, simply falls back to the timetable.
 
-Keeping the load on lurraldebus.eus low (the page is ~400 kB, ~60 kB gzipped, and the only way to get one stop):
+Keeping the load on the operator's servers low (the app API is ~3 kB per stop and the fallback page ~400 kB):
 
 - One shared cache and one request per stop at a time, whatever the number of users: 30 s for a stop somebody
   opened, 100 s for the map tracker, 2 min for "no information" answers.

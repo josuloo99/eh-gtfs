@@ -790,6 +790,11 @@ def _lb_candidates(slug, stop_id, line, exp):
     return out
 
 
+def _lb_seconds(a):
+    secs = a.get("seconds")
+    return secs if secs is not None else a.get("minutes", 0) * 60
+
+
 def lb_match(stop_id, arrivals, fetched, prev=None, known=None):
     """Assign every live arrival of a stop to one scheduled trip. Returns [(arrival, candidate)] (matched only).
 
@@ -803,8 +808,8 @@ def lb_match(stop_id, arrivals, fetched, prev=None, known=None):
     prev, known = prev or {}, known or {}
     slugs = [s for s in lb_slugs() if _lb_has_stop(s, stop_id)]
     used, out = set(), []
-    for a in sorted(arrivals, key=lambda x: x["minutes"]):
-        exp = fetched + a["minutes"] * 60
+    for a in sorted(arrivals, key=_lb_seconds):
+        exp = fetched + _lb_seconds(a)
         cands = []
         for s in slugs:
             cands += _lb_candidates(s, stop_id, a["line"], exp)

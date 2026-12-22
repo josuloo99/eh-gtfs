@@ -1,10 +1,14 @@
-"""Lurraldebus live arrivals (scraped from the public "real time" stop page).
+"""Lurraldebus live arrivals, from the official app's JSON API (with the public web page as fallback).
 
-    https://lurraldebus.eus/real/result/0/<stop_id>
+    POST https://app.lurraldebus.eus/search/ajax_parada_info_app.json
+         {"paradaId": "<GTFS stop_id>"}
 
-The stop_id is the GTFS stop_id of the Lurraldebus operators. The page is server-rendered HTML (about 400 kB,
-60 kB gzipped) listing the next bus of every line that will call at the stop, with the minutes left and the
-occupancy reported by the vehicle. There is no JSON API, so this module is deliberately defensive:
+The app API is the same data as the public "real time" stop page
+(`https://lurraldebus.eus/real/result/0/<stop_id>`), but much smaller (about 3 kB of JSON instead of a ~400 kB
+HTML page / ~60 kB gzipped) and with the seconds in `TiempoEstimado`. It lists every line's next arrivals
+(including occupancy and the pick-up/drop-off badge). If the app API fails or answers something unexpected, the
+old HTML page is used as fallback. The stop_id is the GTFS stop_id of the Lurraldebus operators. The parser is
+deliberately defensive:
 
 * every response is parsed structurally; a page that is neither a result table nor the "no information"
   page counts as a failure (the site layout changed) and is never cached as "empty";
@@ -18,6 +22,7 @@ Only the Python standard library is used.
 """
 import gzip
 import html
+import json
 import logging
 import os
 import re
@@ -33,6 +38,7 @@ from ..gtfs.store import TZ
 log = logging.getLogger("moveuskadi.lurraldebus")
 
 URL = "https://lurraldebus.eus/real/result/0/%s"
+API_URL = "https://app.lurraldebus.eus/search/ajax_parada_info_app.json"
 UA = "mugitu/1.0 (personal use; low-rate, cached)"
 ENABLED = os.environ.get("LURRALDEBUS_LIVE", "1") != "0"
 
@@ -90,12 +96,79 @@ def parse_eta(text, now=None):
     return None
 
 
+def _api_seconds(text, now=None):
+    """`TiempoEstimado` ("HH:MM:SS", sometimes "HH:MM") -> seconds, or None."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    parts = s.split(":")
+    if len(parts) not in (2, 3) or not all(p.isdigit() for p in parts):
+        return None
+    vals = [int(p) for p in parts]
+    if len(vals) == 2:
+        return vals[0] * 60 + vals[1]
+    return vals[0] * 3600 + vals[1] * 60 + vals[2]
+
+
+def parse_api(obj, now=None):
+    """Parse an `ajax_parada_info_app.json` object -> (status, arrivals).
+
+    Same arrival shape as the HTML parser plus `seconds` (exact countdown from `TiempoEstimado`)."""
+    if not isinstance(obj, dict) or "Llegadas" not in obj:
+        return "unparsed", []
+    rows = obj.get("Llegadas")
+    if not isinstance(rows, list):
+        return "unparsed", []
+    out = []
+    for x in rows:
+        if not isinstance(x, dict):
+            continue
+        line = str(x.get("CodigoLinea") or "").strip()
+        secs = _api_seconds(x.get("TiempoEstimado"), now)
+        if not line or secs is None:
+            continue
+        occ = x.get("OcupacionVehiculo")
+        if isinstance(occ, bool):
+            occ = None
+        elif isinstance(occ, (int, float)):
+            occ = int(occ)
+        elif isinstance(occ, str) and occ.strip().isdigit():
+            occ = int(occ.strip())
+        else:
+            occ = None
+        tp = str(x.get("TipoParada") or "").strip().upper().replace(" ", "")
+        if tp == "S":
+            flags = ["pick_up_only"]
+        elif tp == "B":
+            flags = ["drop_off_only"]
+        else:                       # S/B means both boarding and alighting are allowed
+            flags = []
+        out.append({
+            "line": line,
+            "name": str(x.get("DescripcionItinerario") or "").strip(),
+            "headsign": str(x.get("MunicipioDestino") or "").strip(),
+            "minutes": secs // 60,
+            "seconds": secs,
+            "occupancy": occ,
+            "flags": flags,
+        })
+    return ("ok" if out else "empty"), out
+
+
 def parse(page, now=None):
-    """Parse a result page -> (status, arrivals).
+    """Parse a JSON API answer or a result page -> (status, arrivals).
 
     status: 'ok' (>= 1 arrival), 'empty' (the site says there is no information) or 'unparsed'.
-    Each arrival: {line, name, headsign, minutes, occupancy, flags}.
+    Each arrival: {line, name, headsign, minutes, occupancy, flags} (+ `seconds` from the API).
     """
+    if isinstance(page, (dict, list)):
+        return parse_api(page, now)
+    stripped = (page or "").lstrip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            return parse_api(json.loads(page), now)
+        except (TypeError, ValueError):
+            return "unparsed", []
     if _ROW_SPLIT not in page:
         return ("empty" if _NO_INFO in page else "unparsed"), []
     chunks = page.split(_ROW_SPLIT)[1:]
@@ -165,14 +238,30 @@ class Client:
         self._fetch = fetch or self._http
 
     # ---- low level
-    def _http(self, stop_id):
-        req = urllib.request.Request(URL % stop_id, headers={
-            "User-Agent": UA, "Accept-Encoding": "gzip", "Accept-Language": "eu,es;q=0.8,en;q=0.5"})
+    def _read(self, req):
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
             raw = r.read(MAX_BYTES)
             if r.headers.get("Content-Encoding") == "gzip":
                 raw = gzip.decompress(raw)
         return raw.decode("utf-8", "replace")
+
+    def _http(self, stop_id):
+        sid = re.sub(r"\.0$", "", str(stop_id))
+        try:
+            req = urllib.request.Request(API_URL, data=json.dumps({"paradaId": sid}).encode("utf-8"), headers={
+                "User-Agent": UA, "Content-Type": "application/json; charset=utf-8", "Accept": "application/json",
+                "Accept-Encoding": "gzip"})
+            text = self._read(req)
+            obj = json.loads(text)
+            status, _arr = parse_api(obj)
+            if status != "unparsed" and obj.get("Parada"):
+                return text
+            raise ValueError("unknown stop or unexpected app API answer")
+        except Exception as e:
+            log.debug("lurraldebus app API failed for %s (%s); using web page", stop_id, e)
+            req = urllib.request.Request(URL % sid, headers={
+                "User-Agent": UA, "Accept-Encoding": "gzip", "Accept-Language": "eu,es;q=0.8,en;q=0.5"})
+            return self._read(req)
 
     def _failed(self, why, retry_after=0):
         with self.meta:
