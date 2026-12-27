@@ -30,6 +30,7 @@ Nothing is hard-coded: the URLs are resolved at run time from the portal, in thi
 A 401/403 from a feed makes the caller ask for a fresh resolution (`refresh_soon`).
 Only the Python standard library is used.
 """
+import hashlib
 import json
 import logging
 import os
@@ -95,18 +96,22 @@ SOURCES = [
         "replaces_index": True,
     },
     {
-        # SNCF trains (TER Nouvelle-Aquitaine, Intercites, TGV...) in Ipar Euskal Herria: Hendaye, Biarritz, Bayonne,
+        # SNCF trains (TER Nouvelle-Aquitaine, Intercités, TGV...) in Ipar Euskal Herria: Hendaye, Biarritz, Bayonne,
         # Cambo-les-Bains, Saint-Jean-Pied-de-Port... SNCF publishes one GTFS for the whole of France, and its
         # real-time feeds (through the transport.data.gouv.fr proxy) are national too: like Renfe, the importer keeps
         # only the trips that call inside Euskal Herria and the real-time entities are cut to them (store.BBOX_AGENCIES).
         # "NewTripId" is the export whose trip ids match the real-time feeds.
+        # The GTFS-RT Trip Updates feed covers all trains in the next 60 min (on-time ones carry 0 s delay): every
+        # update is real-time, not only disruptions. The static GTFS has no shapes.txt; feeds/sncf_shapes.json holds
+        # the track geometry generated from SNCF's Réseau Ferré National line shapes (tools/make_sncf_shapes.py).
         "slug": "sncf",
         "name": "SNCF",
         "region": "ipar",
         "gtfs_url": "https://eu.ftp.opendatasoft.com/sncf/plandata/Export_OpenData_SNCF_GTFS_NewTripId.zip",
-        # trip_headsign is the train number: show the destination. The real-time feed lists a trip with delays of
-        # 0 s when it has nothing to say (only disruptions are reported): those trains count as untracked.
-        "quirks": {"headsign_last_stop": True, "zero_delay_untracked": True},
+        # trip_headsign is the train number: show the destination. On-time trains are real trip updates too; trains
+        # outside the 60-min feed window are still drawn from the timetable (theoretical fallback).
+        "quirks": {"headsign_last_stop": True, "trip_updates_live": True, "schedule_fallback": True,
+                   "pattern_shapes": "sncf"},
         "rt": {
             "trips": "https://proxy.transport.data.gouv.fr/resource/sncf-gtfs-rt-trip-updates",
             "alerts": "https://proxy.transport.data.gouv.fr/resource/sncf-gtfs-rt-service-alerts",
@@ -204,10 +209,25 @@ def source_label(src):
     return "renfe.com" if src.get("gtfs_url") else "transport.data.gouv.fr"
 
 
+def _pattern_shapes_hash(name):
+    """Hash of feeds/<name>_shapes.json: changes whenever the bundled geometry changes."""
+    try:
+        with open(os.path.join(staticfeeds.FEEDS_DIR, name + "_shapes.json"), "rb") as f:
+            return hashlib.sha1(f.read()).hexdigest()[:12]
+    except OSError:
+        return ""
+
+
 def resolve(src):
     res = _resolve(src)
     if res and src.get("rt_static"):
         res = dict(res, rt=dict(res["rt"], **src["rt_static"]))     # pseudo URLs handled inside core.get_feed
+    if res:
+        name = (src.get("quirks") or {}).get("pattern_shapes")
+        if name:
+            h = _pattern_shapes_hash(name)
+            if h:
+                res = dict(res, stamp=res["stamp"] + "|shapes-" + h)
     return res
 
 

@@ -464,7 +464,8 @@ def _feed_tu_index(slug):
     if idx and idx[0] is f.data:
         return idx[1]
     out = {}
-    drop_zero = AGENCIES[slug].get("quirks", {}).get("zero_delay_untracked")
+    quirks = AGENCIES[slug].get("quirks") or {}
+    drop_zero = quirks.get("zero_delay_untracked") and not quirks.get("trip_updates_live")
     for tu in f.data["trip_updates"]:
         tid = (tu.get("trip") or {}).get("trip_id")
         if tid and drop_zero:
@@ -1975,6 +1976,7 @@ def _departures(slug, station_id, kind="dep", limit=15, now=None, route_ids=None
     if not is_db(slug):
         refresh([slug], ["trips"])
     tus = tu_index(slug)
+    live_updates = (AGENCIES[slug].get("quirks") or {}).get("trip_updates_live")
     col = "dep" if kind == "dep" else "arr"
     cmp_ = "s2.seq>st.seq" if kind == "dep" else "s2.seq<st.seq"
     ph = ",".join("?" * len(stops))
@@ -2013,8 +2015,9 @@ def _departures(slug, station_id, kind="dep", limit=15, now=None, route_ids=None
                 if exp < now - 45:
                     continue
                 # a zero-delay update for a trip that is far away is just the timetable echoed back
-                # (not for Lurraldebus: there an on-time prediction is real data)
-                if src != "sched" and exp - now > 1200 and abs(exp - sched) < 60 and not (tu and (tu.get("lb") or tu.get("db") or tu.get("mb"))):
+                # (not for Lurraldebus or feeds whose trip updates cover every train, e.g. SNCF)
+                if (src != "sched" and exp - now > 1200 and abs(exp - sched) < 60 and not live_updates
+                        and not (tu and (tu.get("lb") or tu.get("db") or tu.get("mb")))):
                     src = "sched"
                 li = line_info(db, r["route_id"])
                 hs = r["headsign"] or lb_headsign(slug, r["tix"]) or li["long"]
@@ -2593,9 +2596,11 @@ def _build_vehicles():
             mine = [o for o in out if o["agency"] == slug]
             if not mine and not is_lb(slug) and not is_mb(slug) and not (is_db(slug) and dbus.ENABLED):
                 out.extend(_scheduled_vehicles(slug, info, db, now))
-            elif mine and not vlist and not is_db(slug) and (info.get("quirks") or {}).get("zero_delay_untracked"):
-                # a feed that reports only the trips with a delay (SNCF, Txik Txak): the others have no live data,
-                # so they are drawn from the timetable, except those the feed does talk about (delayed, cancelled)
+            elif mine and not vlist and not is_db(slug) and (
+                    (info.get("quirks") or {}).get("zero_delay_untracked")
+                    or (info.get("quirks") or {}).get("schedule_fallback")):
+                # feeds without a full-day live list (Txik Txak; SNCF outside its next-60-min trip updates):
+                # draw the remaining trains from the timetable, without duplicating the live ones
                 out.extend(_scheduled_vehicles(slug, info, db, now, skip=_reported_trips(tus) | {o["trip_id"] for o in mine}))
         except Exception:
             log.exception("vehicle build failed for %s", slug)

@@ -1,5 +1,6 @@
 """GTFS static data: import into per-agency SQLite databases and query helpers."""
 import csv
+import hashlib
 import io
 import json
 import math
@@ -127,6 +128,11 @@ def _unknown(s):
     return "" if s.upper() in ("INCONNU", "UNKNOWN", "-") else s
 
 
+def pattern_shape_key(stop_ids):
+    """Key of an ordered stop pattern in feeds/<name>_shapes.json."""
+    return hashlib.sha1("|".join(stop_ids).encode("utf-8")).hexdigest()[:16]
+
+
 def import_gtfs(zip_path, db_path, slug, source_stamp="", opts=None):
     """Import a GTFS zip into a SQLite database. opts (per-source quirks):
     city_in_name: prefix stop names with the town from stops.txt city_name ("Tarnos - 11 novembre 1918"),
@@ -134,8 +140,18 @@ def import_gtfs(zip_path, db_path, slug, source_stamp="", opts=None):
     headsign_town: trips without a headsign get the town of their last stop ("Pamplona/Iruña. Estación Bus" ->
     "Pamplona/Iruña").
     headsign_last_stop: the feed's trip_headsign is not a destination (SNCF gives the train number): every trip gets
-    the name of its last stop instead."""
+    the name of its last stop instead.
+    pattern_shapes: name of feeds/<name>_shapes.json, keyed by pattern_shape_key(ordered stop ids): attach that
+    geometry to every trip whose stop sequence matches (feeds whose GTFS has no shapes.txt)."""
     opts = opts or {}
+    pattern_shapes = {}
+    if opts.get("pattern_shapes"):
+        path = os.path.join(paths.FEEDS_DIR, opts["pattern_shapes"] + "_shapes.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                pattern_shapes = json.load(f).get("shapes") or {}
+        except (OSError, ValueError):
+            pattern_shapes = {}
     tmp = db_path + ".tmp"
     if os.path.exists(tmp):
         os.remove(tmp)
@@ -208,6 +224,7 @@ def import_gtfs(zip_path, db_path, slug, source_stamp="", opts=None):
     # stop_times
     used = set()
     batch = []
+    trip_stops = {} if pattern_shapes else None
     for r in _reader(z, "stop_times.txt"):
         tix = tix_of.get((r.get("trip_id") or "").strip())
         if tix is None or (keep is not None and tix not in keep):
@@ -228,6 +245,8 @@ def import_gtfs(zip_path, db_path, slug, source_stamp="", opts=None):
         except (ValueError, KeyError):
             continue
         used.add(sid)
+        if trip_stops is not None:
+            trip_stops.setdefault(tix, []).append((seq, sid))
         batch.append((tix, seq, sid, arr, dep))
         if len(batch) >= 50000:
             db.executemany("INSERT OR REPLACE INTO stop_times VALUES(?,?,?,?,?)", batch)
@@ -292,6 +311,23 @@ def import_gtfs(zip_path, db_path, slug, source_stamp="", opts=None):
                          int((r.get("exception_type") or "1").strip() or 1))
                         for r in rd if (r.get("service_id") or "").strip() in service_ids))
     db.execute("CREATE INDEX cd_svc ON calendar_dates(service_id)")
+
+    # optional pattern shapes for feeds without shapes.txt (SNCF: RFN track geometry)
+    if trip_stops:
+        shp_trips, shp_pts = [], {}
+        for tix, pairs in trip_stops.items():
+            key = pattern_shape_key([sid for _, sid in sorted(pairs)])
+            pts = pattern_shapes.get(key)
+            if not pts:
+                continue
+            shid = "p-" + key
+            shp_pts.setdefault(shid, pts)
+            shp_trips.append((shid, tix))
+        if shp_pts:
+            db.executemany("INSERT OR REPLACE INTO shapes VALUES(?,?)",
+                           ((k, json.dumps(v, separators=(",", ":"))) for k, v in shp_pts.items()))
+            db.executemany("UPDATE trips SET shape_id=? WHERE tix=?", shp_trips)
+        shp_trips = shp_pts = trip_stops = None
 
     # shapes (only those of the kept trips)
     shp = {}

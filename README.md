@@ -10,7 +10,7 @@ has a region (`eus`, `nav`, `ipar`) and the UI lists them side by side.
 |---|---|---|
 | Euskadi | Open Data Euskadi / MovEuskadi (`data-index.json`, read by `mugitu/core.py`) | all of them (Euskotren, Bizkaibus, Lurraldebus, ...) |
 | Ipar Euskal Herria | transport.data.gouv.fr (configured in `mugitu/gtfs/sources.py`) | Txik Txak |
-| Ipar Euskal Herria | SNCF open data (GTFS) and its real-time feeds via transport.data.gouv.fr | SNCF trains: TER, Intercités, TGV (Hendaye, Biarritz, Bayonne, Cambo, Donibane Garazi...) |
+| Ipar Euskal Herria | SNCF open data (GTFS, GTFS-RT, RFN line shapes) | SNCF trains: TER, Intercités, TGV (Hendaye, Biarritz, Bayonne, Cambo, Donibane Garazi...) |
 | Nafarroa | Spanish Ministry's National Access Point, NAP (`mugitu/gtfs/sources.py`, needs `NAP_API_KEY`) | Interurbano de Navarra, Villavesas (Comarca de Pamplona) |
 | Nafarroa | PDFs typed by hand (`feeds/`, see below) | La Baztanesa (Elizondo - Pamplona - Donostia) |
 | Several areas | NAP and renfe.com | ALSA (NAP), Renfe Cercanias, Renfe Larga y Media Distancia |
@@ -100,10 +100,17 @@ Paris - Hendaye...) and the real-time entities are cut to them.
 
 - `trip_headsign` is the train number, so every trip gets the name of its last stop as destination
   (`headsign_last_stop`); a few night trains have no route name (`INCONNU`) and are named "first stop → last stop".
-- The feed has no vehicle positions and lists a trip with 0 s delays when it has nothing to say (it reports disruptions
-  only), so trains with only zero delays count as untracked (`zero_delay_untracked`, as for Txik Txak): they are drawn
-  from the timetable (theoretical vehicles), and only delayed or cancelled ones are live / estimated. Estimated
-  positions run in a straight line between stations (the GTFS has no shapes) and only inside Euskal Herria.
+- The GTFS-RT trip-updates feed covers every train in the next 60 minutes, including on-time ones (0 s delay), and
+  its trip ids match the static GTFS directly. Every update is therefore treated as live (`trip_updates_live`): a
+  zero delay means on time, not "no information". No vehicle GPS is published, so live trains are placed from their
+  updated stop times (estimated vehicles), and only inside Euskal Herria.
+- Trains outside the 60-minute trip-updates window are still drawn from the timetable as theoretical vehicles
+  (`schedule_fallback`), skipping the ones the live feed already covers.
+- The static GTFS has no `shapes.txt` (SNCF publishes timetables only), so its lines and vehicles would be straight
+  lines between stations. `feeds/sncf_shapes.json` holds the real track geometry for every stop pattern, generated
+  once from SNCF's Réseau Ferré National line shapes (`formes-des-lignes-du-rfn` dataset on data.sncf.com) with
+  `python3 tools/make_sncf_shapes.py` and committed; the importer attaches the matching shape to each trip
+  (`pattern_shapes`). Re-run it only if the SNCF timetable's stop patterns change.
 
 ## Run
 
@@ -127,7 +134,7 @@ index (`data-index.json`) reports a newer timetable. Real-time `.pb` feeds are f
       planning/          directions: planner.py, walk.py (walking router client), places.py + places.json
     static/              the web app (HTML, JS, CSS, service worker, icons)
     feeds/               timetables typed by hand from PDFs (+ their shapes)
-    tools/               one-off generators (make_places.py, make_region.py, make_shapes.py)
+    tools/               one-off generators (make_places.py, make_region.py, make_shapes.py, make_sncf_shapes.py)
     data/                downloaded GTFS and SQLite databases (runtime, not in git)
 
 ## Notes
