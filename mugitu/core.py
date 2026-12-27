@@ -1856,14 +1856,19 @@ _lines_cache = {}
 
 
 def station_lines(slugs, station_id):
-    """Lines that call at a station today (for the line filter), one entry per line. Cached for ten minutes."""
+    """Lines that call at a station today (for the line filter), one entry per line. Includes today's
+    after-midnight calls (GTFS times >= 24:00), so a line that only runs after midnight still has its chip.
+    Cached for ten minutes."""
     today = today_local()
     key = (tuple(slugs), station_id, today)
     hit = _lines_cache.get(key)
     if hit and time.time() - hit[0] < 600:
         return hit[1]
     seen = {}
-    for it in schedule_departures(slugs, station_id, today) or []:
+    items = list(schedule_departures(slugs, station_id, today) or [])
+    items += [it for it in (schedule_departures(slugs, station_id, today + timedelta(days=1)) or [])
+              if it["date"] == today.strftime("%Y%m%d")]
+    for it in items:
         k = it["agency"] + "|" + it["route_id"]
         if k not in seen:
             seen[k] = {f: it[f] for f in ("agency", "route_id", "line", "color", "text_color", "mode")}
@@ -1927,15 +1932,19 @@ def departures(slug, station_id, kind="dep", limit=15, now=None, line=None):
 
 
 def day_departures(slug, station_id, kind="dep", now=None, line=None):
-    """Every remaining call at a station for the rest of the local calendar day, with live data merged in.
-    Used by the station screen for today's full timetable: no earlier services are returned."""
+    """Every remaining call at a station for the current service day(s), with live data merged in.
+
+    Used by the station screen for today's live list. GTFS after-midnight calls (times >= 24:00) belong to
+    the previous service day: at 23:45 a 24:10 call is still today's service, although its clock time is on
+    the next calendar day. Keep today's and yesterday's service days (the latter matters just after midnight)
+    and drop tomorrow's own service day."""
     ts = int(now or time.time())
     day = datetime.fromtimestamp(ts, TZ).date()
-    start, end = service_midnight(day), service_midnight(day + timedelta(days=1))
+    days = {(day - timedelta(days=1)).strftime("%Y%m%d"), day.strftime("%Y%m%d")}
     res = departures(slug, station_id, kind, limit=SCHEDULE_MAX_ROWS, now=now, line=line)
     if res is None:
         return None
-    return [it for it in res if start <= it["sched"] < end][:SCHEDULE_MAX_ROWS]
+    return [it for it in res if it["date"] in days][:SCHEDULE_MAX_ROWS]
 
 
 def _departures_merged(slugs, station_id, kind, limit, now, line=None):

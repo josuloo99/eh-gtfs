@@ -226,8 +226,9 @@ Changing `store.IMPORT_TAG` re-imports every operator, the old database serving 
 ## Timetable for another date
 
 The station and line views have a date bar at the top. In a station, today shows every remaining scheduled service
-of the calendar day from now onward with live data merged in; picking another date shows that day's theoretical
-timetable (no real-time data is merged). The line view always shows the timetable of its date
+of the current service day from now onward with live data merged in, including after-midnight calls (GTFS times
+`>= 24:00`, shown with tomorrow as their clock day); picking another date shows that day's theoretical timetable
+(no real-time data is merged). The line view always shows the timetable of its date
 (today by default); trips opened from it show the same date.
 The selectable range is today minus `SCHEDULE_PAST_DAYS` (default 7) to today plus `SCHEDULE_FUTURE_DAYS`
 (default 60), narrowed to the period each operator's published GTFS covers (calendar and calendar_dates),

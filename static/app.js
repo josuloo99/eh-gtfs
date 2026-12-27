@@ -966,7 +966,11 @@ function depList(d) {
     else tag = `<span class="tag">${t('scheduled')}</span>`;
     tag += flagTags(it.flags);
     if (it.occupancy != null) tag += occChip(it.occupancy);
-    const second = mins < 60 && mins >= 1 ? `<div class="muted small">${clock(it.expected)}</div>` : (Math.abs(it.delay) >= 60 ? `<div class="muted small">${t('sched_short')} ${clock(it.sched)}</div>` : '');
+    const nextDay = dateToYmd(new Date(it.expected * 1000)) !== dateToYmd(new Date(now * 1000));
+    let second;
+    if (mins < 60 && mins >= 1) second = `<div class="muted small">${clock(it.expected)}${nextDay ? ' · ' + esc(t('tomorrow')) : ''}</div>`;
+    else if (Math.abs(it.delay) >= 60) second = `<div class="muted small">${t('sched_short')} ${clock(it.sched)}</div>`;
+    else second = nextDay ? `<div class="muted small">${esc(t('tomorrow'))}</div>` : '';
     h += `<div class="dep${it.cancelled ? ' cancelled' : ''}" ${sharing ? `data-act="share-pick" data-i="${i}"` : 'data-act="trip"'} data-agency="${esc(it.agency || S.view.agency)}" data-trip="${esc(it.trip_id)}" data-date="${esc(it.date)}">
       ${badge(it)}<div class="grow"><div class="dest ellipsis">${esc(it.headsign || it.line)}</div><div class="tags">${tag}</div></div>
       <div class="when"><div class="big${mins < 3 && !it.cancelled ? ' soon' : ''}">${big}</div>${second}</div></div>`;
