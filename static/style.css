@@ -255,7 +255,6 @@ input[type=text], input[type=search], select.field {
 .dep .when { text-align: right; min-width: 72px; flex: none; }
 .dep .when .small { margin-top: var(--sp-2); line-height: 1.2; }
 .dep .big { font-size: var(--fs-xl); font-weight: 700; line-height: 1.1; }
-.dep .big.soon { color: var(--good); }
 .dep.cancelled { opacity: .6; }
 .dep.cancelled .big, .dep.cancelled .dest { text-decoration: line-through; }
 .dest { font-weight: 600; }

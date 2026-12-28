@@ -823,7 +823,7 @@ async function loadFavNext() {
       const el = $('#fav-' + i); if (!el || S.view.name !== 'home') return;
       el.innerHTML = d.items && d.items.length ? d.items.map(it => {
         const min = Math.round((it.expected - nowTs()) / 60);
-        return `<div class="row" style="margin-top:4px">${badge(it)}<span class="grow ellipsis">${esc(it.headsign)}</span><b class="num" style="color:${it.rt ? 'var(--good)' : 'var(--text)'}">${min < 1 ? t('now') : min < 60 ? min + ' ' + t('min') : clock(it.expected)}</b></div>`;
+        return `<div class="row" style="margin-top:4px">${badge(it)}<span class="grow ellipsis">${esc(it.headsign)}</span><b class="num">${min < 1 ? t('now') : min < 60 ? min + ' ' + t('min') : clock(it.expected)}</b></div>`;
       }).join('') : t('no_deps');
     } catch (e) { /* ignore */ }
   }));
@@ -973,7 +973,7 @@ function depList(d) {
     else second = nextDay ? `<div class="muted small">${esc(t('tomorrow'))}</div>` : '';
     h += `<div class="dep${it.cancelled ? ' cancelled' : ''}" ${sharing ? `data-act="share-pick" data-i="${i}"` : 'data-act="trip"'} data-agency="${esc(it.agency || S.view.agency)}" data-trip="${esc(it.trip_id)}" data-date="${esc(it.date)}">
       ${badge(it)}<div class="grow"><div class="dest ellipsis">${esc(it.headsign || it.line)}</div><div class="tags">${tag}</div></div>
-      <div class="when"><div class="big${mins < 3 && !it.cancelled ? ' soon' : ''}">${big}</div>${second}</div></div>`;
+      <div class="when"><div class="big">${big}</div>${second}</div></div>`;
   }
   return h;
 }
